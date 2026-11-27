@@ -68,17 +68,17 @@ This is an undocumented format and may change between Codex versions; the fixtur
 Needs only a C11 compiler; the zstd 1.5.7 decoder is vendored under `src/zstd`.
 
 ```sh
-./build.sh            # native build -> bin/codex-chats (or .exe under MinGW/MSYS)
-./build.sh windows    # cross-compile from Linux -> bin/codex-chats.exe (x86_64-w64-mingw32-gcc)
-CC="zig cc" ./build.sh
+sh ./build.sh            # native build -> bin/codex-chats (or .exe under MinGW/MSYS)
+sh ./build.sh windows    # cross-compile from Linux -> bin/codex-chats.exe (x86_64-w64-mingw32-gcc)
+CC="zig cc" sh ./build.sh
 ```
 MSVC is not supported (uses `dirent.h`); use MinGW, MSYS2, zig or WSL.
 
 ## Test
 
 ```sh
-tests/run.sh bin/codex-chats.exe     # Git Bash on Windows, or any POSIX shell
-UPDATE=1 tests/run.sh bin/codex-chats   # regenerate expected output after an intended change
+bash tests/run.sh bin/codex-chats.exe     # Git Bash on Windows, or any POSIX shell
+UPDATE=1 bash tests/run.sh bin/codex-chats   # regenerate expected output after an intended change
 ```
 Fixtures are synthetic (no real chat content). GitHub Actions builds on Linux, runs the tests on Linux and on a Windows runner (both the fresh build and the committed `bin/codex-chats.exe`), and attaches the exe to a release for `v*` tags.
 

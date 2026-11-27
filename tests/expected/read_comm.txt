@@ -11,3 +11,4 @@ Looking at the discount code.
 ## T1 Assistant · 2026-01-02 10:00Z
 
 Decision: use one discount per price group (limit 25).
+--- stderr ---

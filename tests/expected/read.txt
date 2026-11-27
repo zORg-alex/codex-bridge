@@ -20,3 +20,4 @@ Mistake found: the label app only supports segments.
 
 Fixed: switched to customer segments.
 Done.
+--- stderr ---

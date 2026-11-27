@@ -1,5 +1,6 @@
-
-[truncated: 60 of 426 chars shown; continue with --offset 120]
 e feature. Prices are rounded €.
 
 ## T1 Assistant · 2026-
+--- stderr ---
+
+[truncated: 60 of 426 chars shown; continue with --offset 120]

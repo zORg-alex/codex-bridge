@@ -11,3 +11,4 @@ Wait, 25 active discounts? 😮
 ## T3 User · 2026-01-03 09:00Z
 
 Mistake found: the label app only supports segments.
+--- stderr ---

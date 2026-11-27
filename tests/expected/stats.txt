@@ -8,3 +8,4 @@ Assistant       2 messages        97 chars
 Commentary      1 messages        29 chars
 first:    2026-01-02 10:00Z
 last:     2026-01-03 09:00Z
+--- stderr ---
