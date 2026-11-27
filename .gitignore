@@ -1,0 +1,4 @@
+# Only the Windows release binary is committed (bin/codex-chats.exe).
+bin/*
+!bin/codex-chats.exe
+*.o

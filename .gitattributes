@@ -1,0 +1,7 @@
+# Auto detect text files and perform LF normalization
+* text=auto
+# Shell scripts and test data must stay LF, or bash and the tests break on Windows checkouts
+*.sh       text eol=lf
+tests/**   text eol=lf
+*.zst      binary
+*.exe      binary

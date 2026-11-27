@@ -1,0 +1,13 @@
+# Secret sale
+
+## T1 User · 2026-01-02 10:00Z
+
+Plan the sale feature. Prices are rounded €.
+
+## T2 User · 2026-01-02 10:00Z
+
+Wait, 25 active discounts? 😮
+
+## T3 User · 2026-01-03 09:00Z
+
+Mistake found: the label app only supports segments.
