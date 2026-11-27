@@ -1,0 +1,700 @@
+/*
+ * codex-chats: read local Codex chat transcripts in memory and print the
+ * conversation (user / assistant / optional commentary) to stdout.
+ *
+ * - Reads %CODEX_HOME% or %USERPROFILE%\.codex (override with --home DIR).
+ * - Handles plain .jsonl and zstd-compressed .jsonl.zst session files.
+ * - Joins every segment of a chat (rollout-<ts>-<chatId>[_<segmentId>].jsonl[.zst])
+ *   in chronological order, de-duplicating copies of the same segment.
+ * - Streams and decompresses in RAM; never writes any file.
+ *
+ * Build: ./build.sh (native) or ./build.sh windows (MinGW cross). See README.md.
+ */
+#define _FILE_OFFSET_BITS 64
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <sys/stat.h>
+#include <dirent.h>
+#include "zstd.h"
+
+#ifdef _WIN32
+#include <io.h>
+#include <fcntl.h>
+#include <windows.h>
+#define SEP '\\'
+#else
+#define SEP '/'
+#endif
+
+#define CODEX_CHATS_VERSION "1.1.0"
+
+/* ---------- small helpers ---------- */
+
+static void *xmalloc(size_t n) { void *p = malloc(n ? n : 1); if (!p) { fprintf(stderr, "out of memory\n"); exit(3); } return p; }
+static void *xrealloc(void *p, size_t n) { p = realloc(p, n ? n : 1); if (!p) { fprintf(stderr, "out of memory\n"); exit(3); } return p; }
+static char *xstrdup(const char *s) { size_t n = strlen(s); char *d = xmalloc(n + 1); memcpy(d, s, n + 1); return d; }
+static char *xstrndup(const char *s, size_t n) { char *d = xmalloc(n + 1); memcpy(d, s, n); d[n] = 0; return d; }
+
+typedef struct { char *p; size_t n, cap; } Buf;
+static void buf_add(Buf *b, const char *s, size_t n) {
+    if (b->n + n + 1 > b->cap) { b->cap = (b->n + n + 1) * 2; b->p = xrealloc(b->p, b->cap); }
+    memcpy(b->p + b->n, s, n); b->n += n; b->p[b->n] = 0;
+}
+static void buf_adds(Buf *b, const char *s) { buf_add(b, s, strlen(s)); }
+
+static const char *memfind(const char *h, size_t hn, const char *needle) {
+    size_t nn = strlen(needle);
+    if (nn == 0 || hn < nn) return NULL;
+    const char *end = h + hn - nn;
+    for (const char *p = h; p <= end; p++) {
+        p = memchr(p, needle[0], (size_t)(end - p) + 1);
+        if (!p) return NULL;
+        if (memcmp(p, needle, nn) == 0) return p;
+    }
+    return NULL;
+}
+
+static int ci_contains(const char *h, const char *needle) {
+    size_t nn = strlen(needle);
+    if (!nn) return 1;
+    for (; *h; h++) {
+        size_t i = 0;
+        while (i < nn && h[i] && tolower((unsigned char)h[i]) == tolower((unsigned char)needle[i])) i++;
+        if (i == nn) return 1;
+    }
+    return 0;
+}
+
+/* ---------- minimal JSON DOM (one line at a time) ---------- */
+
+enum { J_NULL, J_BOOL, J_NUM, J_STR, J_ARR, J_OBJ };
+typedef struct J J;
+struct J { int t; char *s; size_t len; J **kids; char **keys; size_t n; };
+
+typedef struct { const char *p, *e; int err; } JP;
+
+static void jfree(J *j) {
+    if (!j) return;
+    for (size_t i = 0; i < j->n; i++) { jfree(j->kids[i]); if (j->keys) free(j->keys[i]); }
+    free(j->kids); free(j->keys); free(j->s); free(j);
+}
+static void jws(JP *p) { while (p->p < p->e && (*p->p == ' ' || *p->p == '\t' || *p->p == '\r' || *p->p == '\n')) p->p++; }
+static J *jnew(int t) { J *j = xmalloc(sizeof *j); memset(j, 0, sizeof *j); j->t = t; return j; }
+
+static void utf8_put(Buf *b, unsigned cp) {
+    char c[4]; size_t n;
+    if (cp < 0x80) { c[0] = (char)cp; n = 1; }
+    else if (cp < 0x800) { c[0] = (char)(0xC0 | cp >> 6); c[1] = (char)(0x80 | (cp & 63)); n = 2; }
+    else if (cp < 0x10000) { c[0] = (char)(0xE0 | cp >> 12); c[1] = (char)(0x80 | ((cp >> 6) & 63)); c[2] = (char)(0x80 | (cp & 63)); n = 3; }
+    else { c[0] = (char)(0xF0 | cp >> 18); c[1] = (char)(0x80 | ((cp >> 12) & 63)); c[2] = (char)(0x80 | ((cp >> 6) & 63)); c[3] = (char)(0x80 | (cp & 63)); n = 4; }
+    buf_add(b, c, n);
+}
+static int hex4(const char *s, unsigned *out) {
+    unsigned v = 0;
+    for (int i = 0; i < 4; i++) {
+        char c = s[i]; v <<= 4;
+        if (c >= '0' && c <= '9') v |= (unsigned)(c - '0');
+        else if (c >= 'a' && c <= 'f') v |= (unsigned)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') v |= (unsigned)(c - 'A' + 10);
+        else return 0;
+    }
+    *out = v; return 1;
+}
+static char *jstr(JP *p, size_t *len) {
+    Buf b = {0};
+    p->p++; /* opening quote */
+    while (p->p < p->e) {
+        const char *start = p->p;
+        while (p->p < p->e && *p->p != '"' && *p->p != '\\') p->p++;
+        if (p->p > start) buf_add(&b, start, (size_t)(p->p - start));
+        if (p->p >= p->e) break;
+        if (*p->p == '"') { p->p++; if (!b.p) buf_add(&b, "", 0); *len = b.n; return b.p; }
+        p->p++;
+        if (p->p >= p->e) break;
+        char c = *p->p++;
+        switch (c) {
+        case 'n': buf_add(&b, "\n", 1); break;
+        case 't': buf_add(&b, "\t", 1); break;
+        case 'r': buf_add(&b, "\r", 1); break;
+        case 'b': buf_add(&b, "\b", 1); break;
+        case 'f': buf_add(&b, "\f", 1); break;
+        case 'u': {
+            unsigned cp;
+            if (p->e - p->p < 4 || !hex4(p->p, &cp)) { p->err = 1; free(b.p); return NULL; }
+            p->p += 4;
+            if (cp >= 0xD800 && cp < 0xDC00 && p->e - p->p >= 6 && p->p[0] == '\\' && p->p[1] == 'u') {
+                unsigned lo;
+                if (hex4(p->p + 2, &lo) && lo >= 0xDC00 && lo < 0xE000) { cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00); p->p += 6; }
+                else cp = 0xFFFD;
+            } else if (cp >= 0xD800 && cp < 0xE000) cp = 0xFFFD;
+            utf8_put(&b, cp);
+            break;
+        }
+        default: buf_add(&b, &c, 1);
+        }
+    }
+    p->err = 1; free(b.p); return NULL;
+}
+static J *jval(JP *p, int depth) {
+    jws(p);
+    if (p->p >= p->e || depth > 200) { p->err = 1; return NULL; }
+    char c = *p->p;
+    if (c == '"') { J *j = jnew(J_STR); j->s = jstr(p, &j->len); if (p->err) { jfree(j); return NULL; } return j; }
+    if (c == '{' || c == '[') {
+        int obj = c == '{';
+        J *j = jnew(obj ? J_OBJ : J_ARR); size_t cap = 0;
+        p->p++; jws(p);
+        if (p->p < p->e && *p->p == (obj ? '}' : ']')) { p->p++; return j; }
+        for (;;) {
+            char *key = NULL;
+            if (obj) {
+                jws(p);
+                size_t kl;
+                if (p->p >= p->e || *p->p != '"' || !(key = jstr(p, &kl))) { p->err = 1; jfree(j); return NULL; }
+                jws(p);
+                if (p->p >= p->e || *p->p != ':') { free(key); p->err = 1; jfree(j); return NULL; }
+                p->p++;
+            }
+            J *v = jval(p, depth + 1);
+            if (!v) { free(key); jfree(j); return NULL; }
+            if (j->n == cap) {
+                cap = cap ? cap * 2 : 8;
+                j->kids = xrealloc(j->kids, cap * sizeof(J *));
+                if (obj) j->keys = xrealloc(j->keys, cap * sizeof(char *));
+            }
+            j->kids[j->n] = v; if (obj) j->keys[j->n] = key; j->n++;
+            jws(p);
+            if (p->p < p->e && *p->p == ',') { p->p++; continue; }
+            if (p->p < p->e && *p->p == (obj ? '}' : ']')) { p->p++; return j; }
+            p->err = 1; jfree(j); return NULL;
+        }
+    }
+    /* number / true / false / null: keep raw token */
+    const char *s = p->p;
+    while (p->p < p->e && !strchr(",]} \t\r\n", *p->p)) p->p++;
+    if (p->p == s) { p->err = 1; return NULL; }
+    J *j = jnew(c == 't' || c == 'f' ? J_BOOL : c == 'n' ? J_NULL : J_NUM);
+    j->s = xstrndup(s, (size_t)(p->p - s)); j->len = (size_t)(p->p - s);
+    return j;
+}
+static J *jparse(const char *s, size_t n) { JP p = { s, s + n, 0 }; J *j = jval(&p, 0); return p.err ? (jfree(j), NULL) : j; }
+static J *jget(J *o, const char *k) {
+    if (!o || o->t != J_OBJ) return NULL;
+    for (size_t i = 0; i < o->n; i++) if (strcmp(o->keys[i], k) == 0) return o->kids[i];
+    return NULL;
+}
+static const char *jgets(J *o, const char *k) { J *v = jget(o, k); return v && v->t == J_STR ? v->s : NULL; }
+
+/* ---------- line reader over plain or zstd file ---------- */
+
+typedef int (*LineFn)(const char *line, size_t n, void *ctx); /* return nonzero to stop */
+
+static int interesting(const char *l, size_t n) {
+    /* Cheap pre-filter so huge tool-output lines are never JSON-parsed. */
+    /* Codex writes {"timestamp":...,"type":"event_msg",...}: the type sits near the start. */
+    if (!memfind(l, n < 256 ? n : 256, "\"event_msg\"")) return 0;
+    return memfind(l, n, "\"UserMessage\"") || memfind(l, n, "\"AgentMessage\"") ||
+           memfind(l, n, "\"user_message\"") || memfind(l, n, "\"agent_message\"");
+}
+
+static int feed(Buf *line, const char *data, size_t n, LineFn fn, void *ctx) {
+    while (n) {
+        const char *nl = memchr(data, '\n', n);
+        size_t take = nl ? (size_t)(nl - data) : n;
+        buf_add(line, data, take);
+        if (!nl) return 0;
+        if (line->n && fn(line->p, line->n, ctx)) return 1;
+        line->n = 0;
+        data += take + 1; n -= take + 1;
+    }
+    return 0;
+}
+
+static int read_lines(const char *path, LineFn fn, void *ctx) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "cannot open %s\n", path); return -1; }
+    size_t pl = strlen(path);
+    int zst = pl > 4 && strcmp(path + pl - 4, ".zst") == 0;
+    Buf line = {0};
+    size_t inCap = zst ? ZSTD_DStreamInSize() : (1 << 20), outCap = ZSTD_DStreamOutSize();
+    char *in = xmalloc(inCap), *out = zst ? xmalloc(outCap) : NULL;
+    int stop = 0, rc = 0;
+    if (!zst) {
+        size_t r;
+        while (!stop && (r = fread(in, 1, inCap, f)) > 0) stop = feed(&line, in, r, fn, ctx);
+    } else {
+        ZSTD_DCtx *d = ZSTD_createDCtx();
+        size_t r;
+        while (!stop && (r = fread(in, 1, inCap, f)) > 0) {
+            ZSTD_inBuffer ib = { in, r, 0 };
+            while (!stop && ib.pos < ib.size) {
+                ZSTD_outBuffer ob = { out, outCap, 0 };
+                size_t z = ZSTD_decompressStream(d, &ob, &ib);
+                if (ZSTD_isError(z)) { fprintf(stderr, "zstd error in %s: %s\n", path, ZSTD_getErrorName(z)); stop = 1; rc = -1; break; }
+                stop = feed(&line, out, ob.pos, fn, ctx);
+            }
+        }
+        /* flush remaining output */
+        for (;;) {
+            if (stop) break;
+            ZSTD_inBuffer ib = { in, 0, 0 };
+            ZSTD_outBuffer ob = { out, outCap, 0 };
+            size_t z = ZSTD_decompressStream(d, &ob, &ib);
+            if (ZSTD_isError(z) || ob.pos == 0) break;
+            stop = feed(&line, out, ob.pos, fn, ctx);
+        }
+        ZSTD_freeDCtx(d);
+    }
+    if (!stop && line.n) fn(line.p, line.n, ctx);
+    free(line.p); free(in); free(out); fclose(f);
+    return rc;
+}
+
+/* ---------- session discovery ---------- */
+
+typedef struct { char *path, *name; long long size; } Seg;
+typedef struct { char id[37]; char *title, *updated, *cwd; Seg *segs; size_t nseg, capseg; long long bytes; } Chat;
+typedef struct { Chat *v; size_t n, cap; } Chats;
+typedef struct { char **v; size_t n, cap; } Strs;
+
+static void strs_add(Strs *s, char *x) { if (s->n == s->cap) { s->cap = s->cap ? s->cap * 2 : 64; s->v = xrealloc(s->v, s->cap * sizeof(char *)); } s->v[s->n++] = x; }
+
+static int is_uuid_at(const char *s) {
+    static const int dash[] = { 8, 13, 18, 23 };
+    for (int i = 0; i < 36; i++) {
+        int d = 0; for (int k = 0; k < 4; k++) if (dash[k] == i) d = 1;
+        if (d ? s[i] != '-' : !isxdigit((unsigned char)s[i])) return 0;
+    }
+    return 1;
+}
+
+/* rollout-YYYY-MM-DDTHH-MM-SS-<uuid>[_<uuid>].jsonl[.zst] -> chat uuid */
+static int chat_id_from_name(const char *name, char id[37]) {
+    size_t n = strlen(name);
+    if (strncmp(name, "rollout-", 8) != 0 || n < 8 + 20 + 36 + 6) return 0;
+    if (!(n > 6 && strcmp(name + n - 6, ".jsonl") == 0) && !(n > 10 && strcmp(name + n - 10, ".jsonl.zst") == 0)) return 0;
+    const char *u = name + 28;
+    if (!is_uuid_at(u)) return 0;
+    memcpy(id, u, 36); id[36] = 0;
+    return 1;
+}
+
+static void walk(const char *dir, Strs *out, int depth) {
+    if (depth > 6) return;
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.') continue;
+        size_t L = strlen(dir) + strlen(e->d_name) + 2;
+        char *p = xmalloc(L);
+        snprintf(p, L, "%s%c%s", dir, SEP, e->d_name);
+        struct stat st;
+        if (stat(p, &st) != 0) { free(p); continue; }
+        if (S_ISDIR(st.st_mode)) { walk(p, out, depth + 1); free(p); }
+        else if (strncmp(e->d_name, "rollout-", 8) == 0) strs_add(out, p);
+        else free(p);
+    }
+    closedir(d);
+}
+
+static const char *base(const char *p) { const char *b = p; for (; *p; p++) if (*p == '/' || *p == '\\') b = p + 1; return b; }
+
+/* sort key: name without .zst; uncompressed first for equal names */
+static int seg_cmp(const void *a, const void *b) {
+    const char *x = base(*(char *const *)a), *y = base(*(char *const *)b);
+    size_t xl = strlen(x), yl = strlen(y);
+    int xz = xl > 4 && !strcmp(x + xl - 4, ".zst"), yz = yl > 4 && !strcmp(y + yl - 4, ".zst");
+    size_t xk = xl - (xz ? 4 : 0), yk = yl - (yz ? 4 : 0);
+    size_t m = xk < yk ? xk : yk;
+    int c = memcmp(x, y, m);
+    if (c) return c;
+    if (xk != yk) return xk < yk ? -1 : 1;
+    return xz - yz;
+}
+
+static Chat *find_chat(Chats *cs, const char *id) {
+    for (size_t i = 0; i < cs->n; i++) if (!strcmp(cs->v[i].id, id)) return &cs->v[i];
+    return NULL;
+}
+
+typedef struct { Chats *cs; } IdxCtx;
+static int index_line(const char *l, size_t n, void *vctx) {
+    IdxCtx *c = vctx;
+    J *j = jparse(l, n);
+    if (!j) return 0;
+    const char *id = jgets(j, "id"), *t = jgets(j, "thread_name"), *u = jgets(j, "updated_at");
+    if (id && strlen(id) == 36) {
+        Chat *ch = find_chat(c->cs, id);
+        if (ch) {
+            if (t && *t) { free(ch->title); ch->title = xstrdup(t); }
+            if (u) { free(ch->updated); ch->updated = xstrdup(u); }
+        }
+    }
+    jfree(j);
+    return 0;
+}
+
+static void load_chats(const char *home, Chats *cs) {
+    Strs files = {0};
+    const char *subs[] = { "sessions", "archived_sessions" };
+    for (int i = 0; i < 2; i++) {
+        size_t L = strlen(home) + 32; char *d = xmalloc(L);
+        snprintf(d, L, "%s%c%s", home, SEP, subs[i]);
+        walk(d, &files, 0); free(d);
+    }
+    if (!files.n) { fprintf(stderr, "No Codex session files found under %s\n", home); exit(2); }
+    qsort(files.v, files.n, sizeof(char *), seg_cmp);
+    const char *prev = NULL; size_t prevk = 0;
+    for (size_t i = 0; i < files.n; i++) {
+        const char *nm = base(files.v[i]);
+        size_t nl = strlen(nm), k = nl - ((nl > 4 && !strcmp(nm + nl - 4, ".zst")) ? 4 : 0);
+        char id[37];
+        if (prev && prevk == k && !memcmp(prev, nm, k)) { free(files.v[i]); continue; } /* duplicate copy */
+        if (!chat_id_from_name(nm, id)) { free(files.v[i]); continue; }
+        prev = nm; prevk = k;
+        Chat *ch = find_chat(cs, id);
+        if (!ch) {
+            if (cs->n == cs->cap) { cs->cap = cs->cap ? cs->cap * 2 : 64; cs->v = xrealloc(cs->v, cs->cap * sizeof(Chat)); }
+            ch = &cs->v[cs->n++]; memset(ch, 0, sizeof *ch); memcpy(ch->id, id, 37);
+        }
+        struct stat st; long long sz = stat(files.v[i], &st) == 0 ? (long long)st.st_size : 0;
+        if (ch->nseg == ch->capseg) { ch->capseg = ch->capseg ? ch->capseg * 2 : 4; ch->segs = xrealloc(ch->segs, ch->capseg * sizeof(Seg)); }
+        ch->segs[ch->nseg].path = files.v[i]; ch->segs[ch->nseg].name = (char *)nm; ch->segs[ch->nseg].size = sz; ch->nseg++;
+        ch->bytes += sz;
+    }
+    free(files.v);
+    size_t L = strlen(home) + 32; char *idx = xmalloc(L);
+    snprintf(idx, L, "%s%csession_index.jsonl", home, SEP);
+    FILE *f = fopen(idx, "rb");
+    if (f) { fclose(f); IdxCtx c = { cs }; read_lines(idx, index_line, &c); }
+    free(idx);
+    for (size_t i = 0; i < cs->n; i++) if (!cs->v[i].title) cs->v[i].title = xstrdup("Untitled");
+}
+
+/* Working directory recorded in the chat's last segment header (session_meta). */
+static int meta_line(const char *l, size_t n, void *vctx) {
+    char **out = vctx;
+    J *j = jparse(l, n);
+    if (j) {
+        const char *t = jgets(j, "type");
+        if (t && !strcmp(t, "session_meta")) { const char *c = jgets(jget(j, "payload"), "cwd"); if (c) *out = xstrdup(c); }
+        jfree(j);
+    }
+    return 1; /* first line only */
+}
+static const char *chat_cwd(Chat *c) {
+    if (!c->cwd) {
+        if (c->nseg) read_lines(c->segs[c->nseg - 1].path, meta_line, &c->cwd);
+        if (!c->cwd) c->cwd = xstrdup("");
+    }
+    return c->cwd;
+}
+static const char *last_component(const char *p) {
+    static char b[128];
+    size_t n = strlen(p);
+    while (n && (p[n - 1] == '\\' || p[n - 1] == '/')) n--;
+    size_t s = n;
+    while (s && p[s - 1] != '\\' && p[s - 1] != '/') s--;
+    size_t k = n - s < sizeof b - 1 ? n - s : sizeof b - 1;
+    memcpy(b, p + s, k); b[k] = 0;
+    return b;
+}
+
+static const char *last_seg_name(const Chat *c) { return c->nseg ? c->segs[c->nseg - 1].name : ""; }
+static int chat_recent_cmp(const void *a, const void *b) {
+    /* newest activity first: compare segment start time embedded in last segment name */
+    return strcmp(last_seg_name((const Chat *)b) + 8, last_seg_name((const Chat *)a) + 8);
+}
+
+/* ---------- message extraction ---------- */
+
+enum { R_USER, R_ASSIST, R_COMMENT };
+static const char *role_name[] = { "User", "Assistant", "Commentary" };
+typedef struct { int role; char ts[20]; char *text; int turn; } Msg;
+typedef struct { Msg *v; size_t n, cap; } Msgs;
+static void msgs_add(Msgs *m, int role, const char *ts, char *text) {
+    if (m->n == m->cap) { m->cap = m->cap ? m->cap * 2 : 128; m->v = xrealloc(m->v, m->cap * sizeof(Msg)); }
+    Msg *x = &m->v[m->n++]; x->role = role; x->text = text; x->turn = 0;
+    x->ts[0] = 0;
+    if (ts) { /* 2026-11-17T10:58:29.123Z -> 2026-11-17 10:58Z */
+        size_t n = strlen(ts) < 16 ? strlen(ts) : 16;
+        memcpy(x->ts, ts, n); x->ts[n] = 0;
+        if (n > 10 && x->ts[10] == 'T') x->ts[10] = ' ';
+        if (n == 16) { x->ts[16] = 'Z'; x->ts[17] = 0; }
+    }
+}
+
+typedef struct { Msgs done, legacy; Strs *seen; } SegCtx;
+
+static int seen_check(Strs *s, const char *id) {
+    for (size_t i = s->n; i-- > 0;) if (!strcmp(s->v[i], id)) return 1;
+    strs_add(s, xstrdup(id)); return 0;
+}
+
+static char *clean(const char *s) {
+    /* normalise newlines, strip terminal control chars */
+    size_t n = strlen(s); char *o = xmalloc(n + 1), *q = o;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '\r') { *q++ = '\n'; if (i + 1 < n && s[i + 1] == '\n') i++; continue; }
+        if ((c < 0x20 && c != '\n' && c != '\t') || c == 0x7f) { *q++ = '?'; continue; }
+        *q++ = (char)c;
+    }
+    *q = 0; return o;
+}
+
+static int seg_line(const char *l, size_t n, void *vctx) {
+    SegCtx *c = vctx;
+    if (!interesting(l, n)) return 0;
+    J *j = jparse(l, n);
+    if (!j) return 0;
+    J *p = jget(j, "payload");
+    const char *type = jgets(j, "type"), *ts = jgets(j, "timestamp");
+    if (!type || strcmp(type, "event_msg") || !p || p->t != J_OBJ) { jfree(j); return 0; }
+    const char *pt = jgets(p, "type");
+    if (pt && (!strcmp(pt, "user_message") || !strcmp(pt, "agent_message"))) {
+        const char *m = jgets(p, "message");
+        if (m) msgs_add(&c->legacy, !strcmp(pt, "user_message") ? R_USER : R_ASSIST, ts, clean(m));
+    } else if (pt && !strcmp(pt, "item_completed")) {
+        J *it = jget(p, "item");
+        const char *itype = jgets(it, "type");
+        int role = itype && !strcmp(itype, "UserMessage") ? R_USER : itype && !strcmp(itype, "AgentMessage") ? R_ASSIST : -1;
+        const char *iid = jgets(it, "id");
+        if (role >= 0 && !(iid && seen_check(c->seen, iid))) {
+            J *ct = jget(it, "content");
+            Buf b = {0};
+            if (ct && ct->t == J_STR) buf_add(&b, ct->s, ct->len);
+            else if (ct && ct->t == J_ARR)
+                for (size_t i = 0; i < ct->n; i++) {
+                    if (i) buf_adds(&b, "\n");
+                    const char *tx = jgets(ct->kids[i], "text");
+                    buf_adds(&b, tx ? tx : "[non-text content]");
+                }
+            int blank = 1;
+            for (size_t i = 0; i < b.n; i++) if (!isspace((unsigned char)b.p[i])) { blank = 0; break; }
+            if (!blank || role == R_USER) {
+                const char *ph = jgets(it, "phase");
+                if (role == R_ASSIST && ph && !strcmp(ph, "commentary")) role = R_COMMENT;
+                msgs_add(&c->done, role, ts, clean(blank ? "[no text]" : b.p));
+            }
+            free(b.p);
+        }
+    }
+    jfree(j);
+    return 0;
+}
+
+static void load_messages(Chat *ch, Msgs *all) {
+    Strs seen = {0};
+    for (size_t s = 0; s < ch->nseg; s++) {
+        SegCtx c = { {0}, {0}, &seen };
+        read_lines(ch->segs[s].path, seg_line, &c);
+        Msgs *use = c.done.n ? &c.done : &c.legacy, *drop = c.done.n ? &c.legacy : &c.done;
+        for (size_t i = 0; i < use->n; i++) {
+            if (all->n == all->cap) { all->cap = all->cap ? all->cap * 2 : 256; all->v = xrealloc(all->v, all->cap * sizeof(Msg)); }
+            all->v[all->n++] = use->v[i];
+        }
+        for (size_t i = 0; i < drop->n; i++) free(drop->v[i].text);
+        free(c.done.v); free(c.legacy.v);
+    }
+    int turn = 0;
+    for (size_t i = 0; i < all->n; i++) { if (all->v[i].role == R_USER) turn++; all->v[i].turn = turn; }
+    for (size_t i = 0; i < seen.n; i++) free(seen.v[i]);
+    free(seen.v);
+}
+
+/* ---------- output ---------- */
+
+static void out(const char *s, size_t n) { fwrite(s, 1, n, stdout); }
+
+static void human_size(long long b, char *o, size_t n) {
+    if (b >= 1 << 20) snprintf(o, n, "%.1fM", (double)b / (1 << 20));
+    else snprintf(o, n, "%lldK", (b + 1023) / 1024);
+}
+
+static void usage(void) {
+    fputs(
+"codex-chats - read local Codex chats in memory (no files written)\n"
+"\n"
+"usage: codex-chats [--home DIR] <command> [options]\n"
+"  list  [--search TEXT] [--project TEXT] [--all]\n"
+"                                          chats, newest first (Guardian reviews hidden unless --all);\n"
+"                                          --project matches the chat's recorded working folder\n"
+"  files <chatId>                          segment files of a chat\n"
+"  read  <chatId> [--users] [--commentary] [--turns A-B] [--offset N] [--max N]\n"
+"                                          print conversation as markdown (default --max 60000 chars;\n"
+"                                          next offset is printed to stderr)\n"
+"  stats <chatId>                          folder, turns, messages and characters by role\n"
+"  grep  <text> [--id chatId] [--project TEXT] [--users] [--commentary] [--all] [--limit N]\n"
+"                                          case-insensitive search in messages; prints chat/turn/snippet\n"
+"\n"
+"  --version\n"
+"\n"
+"Default home: %CODEX_HOME% or %USERPROFILE%\\.codex (Linux/macOS: $CODEX_HOME or ~/.codex)\n"
+"Reads only; never writes files.\n", stderr);
+}
+
+static int parse_range(const char *s, int *a, int *b) {
+    char *e; long x = strtol(s, &e, 10);
+    if (e == s) return 0;
+    if (*e == 0) { *a = *b = (int)x; return 1; }
+    if (*e != '-') return 0;
+    long y = strtol(e + 1, &e, 10);
+    if (*e) return 0;
+    *a = (int)x; *b = (int)y; return 1;
+}
+
+int main(int argc, char **argv) {
+#ifdef _WIN32
+    _setmode(_fileno(stdout), _O_BINARY);
+    SetConsoleOutputCP(CP_UTF8);
+#endif
+    const char *home = NULL, *cmd = NULL, *arg = NULL, *search = NULL, *idopt = NULL, *project = NULL;
+    int all = 0, users = 0, commentary = 0, ta = 0, tb = 0, has_turns = 0, limit = 50;
+    long long offset = 0, maxc = 60000;
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (!strcmp(a, "--home") && i + 1 < argc) home = argv[++i];
+        else if (!strcmp(a, "--search") && i + 1 < argc) search = argv[++i];
+        else if (!strcmp(a, "--id") && i + 1 < argc) idopt = argv[++i];
+        else if (!strcmp(a, "--project") && i + 1 < argc) project = argv[++i];
+        else if (!strcmp(a, "--version")) { puts("codex-chats " CODEX_CHATS_VERSION); return 0; }
+        else if (!strcmp(a, "--all")) all = 1;
+        else if (!strcmp(a, "--users")) users = 1;
+        else if (!strcmp(a, "--commentary")) commentary = 1;
+        else if (!strcmp(a, "--turns") && i + 1 < argc) { if (!parse_range(argv[++i], &ta, &tb)) { usage(); return 2; } has_turns = 1; }
+        else if (!strcmp(a, "--turn") && i + 1 < argc) { if (!parse_range(argv[++i], &ta, &tb)) { usage(); return 2; } has_turns = 1; }
+        else if (!strcmp(a, "--offset") && i + 1 < argc) offset = atoll(argv[++i]);
+        else if (!strcmp(a, "--max") && i + 1 < argc) maxc = atoll(argv[++i]);
+        else if (!strcmp(a, "--limit") && i + 1 < argc) limit = atoi(argv[++i]);
+        else if (!strcmp(a, "-h") || !strcmp(a, "--help")) { usage(); return 0; }
+        else if (a[0] == '-' && a[1] == '-') { fprintf(stderr, "unknown option %s\n", a); usage(); return 2; }
+        else if (!cmd) cmd = a;
+        else if (!arg) arg = a;
+        else { usage(); return 2; }
+    }
+    if (!cmd) { usage(); return 2; }
+
+    char homebuf[4096];
+    if (!home) {
+        const char *ch = getenv("CODEX_HOME");
+        if (ch && *ch) home = ch;
+        else {
+            const char *up = getenv("USERPROFILE");
+            if (!up || !*up) up = getenv("HOME");
+            if (!up) { fprintf(stderr, "Set --home\n"); return 2; }
+            snprintf(homebuf, sizeof homebuf, "%s%c.codex", up, SEP);
+            home = homebuf;
+        }
+    }
+
+    Chats cs = {0};
+    load_chats(home, &cs);
+    qsort(cs.v, cs.n, sizeof(Chat), chat_recent_cmp);
+
+    if (!strcmp(cmd, "list")) {
+        printf("%-36s  %-16s  %4s  %7s  %-20s  %s\n", "id", "last segment", "segs", "size", "project", "title");
+        for (size_t i = 0; i < cs.n; i++) {
+            Chat *c = &cs.v[i];
+            if (!all && !strcmp(c->title, "Guardian review")) continue;
+            if (search && !ci_contains(c->title, search)) continue;
+            if (project && !ci_contains(chat_cwd(c), project)) continue;
+            char sz[32], when[17] = {0};
+            human_size(c->bytes, sz, sizeof sz);
+            const char *ln = last_seg_name(c);
+            if (strlen(ln) >= 24) { memcpy(when, ln + 8, 16); when[10] = ' '; when[13] = ':'; }
+            printf("%-36s  %-16s  %4zu  %7s  %-20.20s  %s\n", c->id, when, c->nseg, sz, last_component(chat_cwd(c)), c->title);
+        }
+        return 0;
+    }
+
+    if (!strcmp(cmd, "grep")) {
+        if (!arg) { usage(); return 2; }
+        int hits = 0;
+        for (size_t i = 0; i < cs.n && hits < limit; i++) {
+            Chat *c = &cs.v[i];
+            if (idopt ? strcmp(c->id, idopt) != 0 : (!all && !strcmp(c->title, "Guardian review"))) continue;
+            if (project && !idopt && !ci_contains(chat_cwd(c), project)) continue;
+            Msgs m = {0};
+            load_messages(c, &m);
+            for (size_t k = 0; k < m.n && hits < limit; k++) {
+                Msg *x = &m.v[k];
+                if (x->role == R_COMMENT && !commentary) continue;
+                if (users && x->role != R_USER) continue;
+                /* find first match position */
+                size_t nl = strlen(arg), tl = strlen(x->text), pos = (size_t)-1;
+                for (size_t q = 0; q + nl <= tl; q++) {
+                    size_t r = 0;
+                    while (r < nl && tolower((unsigned char)x->text[q + r]) == tolower((unsigned char)arg[r])) r++;
+                    if (r == nl) { pos = q; break; }
+                }
+                if (pos == (size_t)-1) continue;
+                size_t s = pos > 120 ? pos - 120 : 0, e = pos + nl + 160 < tl ? pos + nl + 160 : tl;
+                while (s > 0 && ((unsigned char)x->text[s] & 0xC0) == 0x80) s--;
+                while (e < tl && ((unsigned char)x->text[e] & 0xC0) == 0x80) e++;
+                printf("%s  T%d  %-10s %s  [%s]\n  ", c->id, x->turn, role_name[x->role], x->ts, c->title);
+                for (size_t q = s; q < e; q++) putchar(x->text[q] == '\n' ? ' ' : x->text[q]);
+                printf("\n");
+                hits++;
+            }
+            for (size_t k = 0; k < m.n; k++) free(m.v[k].text);
+            free(m.v);
+        }
+        if (hits >= limit) fprintf(stderr, "Stopped at --limit %d hits\n", limit);
+        return 0;
+    }
+
+    if (!arg) { usage(); return 2; }
+    Chat *c = find_chat(&cs, arg);
+    if (!c) { fprintf(stderr, "Chat %s not found. Use: codex-chats list\n", arg); return 1; }
+
+    if (!strcmp(cmd, "files")) {
+        for (size_t s = 0; s < c->nseg; s++) {
+            char sz[32]; human_size(c->segs[s].size, sz, sizeof sz);
+            printf("%7s  %s\n", sz, c->segs[s].path);
+        }
+        return 0;
+    }
+
+    Msgs m = {0};
+    load_messages(c, &m);
+
+    if (!strcmp(cmd, "stats")) {
+        size_t cnt[3] = {0}, chars[3] = {0};
+        int turns = 0;
+        for (size_t i = 0; i < m.n; i++) { cnt[m.v[i].role]++; chars[m.v[i].role] += strlen(m.v[i].text); if (m.v[i].turn > turns) turns = m.v[i].turn; }
+        printf("chat:     %s\ntitle:    %s\nfolder:   %s\nsegments: %zu (%lld bytes on disk)\nturns:    %d\n", c->id, c->title, chat_cwd(c), c->nseg, c->bytes, turns);
+        for (int r = 0; r < 3; r++) printf("%-10s %6zu messages %9zu chars\n", role_name[r], cnt[r], chars[r]);
+        if (m.n) printf("first:    %s\nlast:     %s\n", m.v[0].ts, m.v[m.n - 1].ts);
+        return 0;
+    }
+
+    if (!strcmp(cmd, "read")) {
+        Buf b = {0};
+        buf_adds(&b, "# "); buf_adds(&b, c->title); buf_adds(&b, "\n\n");
+        for (size_t i = 0; i < m.n; i++) {
+            Msg *x = &m.v[i];
+            if (x->role == R_COMMENT && !commentary) continue;
+            if (users && x->role != R_USER) continue;
+            if (has_turns && (x->turn < ta || x->turn > tb)) continue;
+            char hdr[96];
+            snprintf(hdr, sizeof hdr, "## T%d %s · %s\n\n", x->turn, role_name[x->role], x->ts);
+            buf_adds(&b, hdr); buf_adds(&b, x->text); buf_adds(&b, "\n\n");
+        }
+        if (!b.p) buf_add(&b, "", 0);
+        long long total = (long long)b.n;
+        if (offset > total) { fprintf(stderr, "offset %lld beyond end (%lld chars)\n", offset, total); return 1; }
+        long long end = maxc > 0 && offset + maxc < total ? offset + maxc : total;
+        /* don't cut inside a UTF-8 sequence */
+        while (end < total && ((unsigned char)b.p[end] & 0xC0) == 0x80) end++;
+        out(b.p + offset, (size_t)(end - offset));
+        if (end < total) fprintf(stderr, "\n[truncated: %lld of %lld chars shown; continue with --offset %lld]\n", end - offset, total, end);
+        return 0;
+    }
+
+    usage();
+    return 2;
+}

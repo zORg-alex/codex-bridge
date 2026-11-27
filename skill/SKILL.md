@@ -1,0 +1,107 @@
+---
+name: codex-chat-history
+description: Read past Codex/ChatGPT coding chats from ~/.codex in memory to recover decisions, mistakes and open items before continuing work on a feature in any project.
+---
+
+# Reading previous Codex chats for context
+
+Use when the user asks to continue or change a feature that was worked on earlier in Codex/ChatGPT, or asks what was decided or tried before. Goal: recover decisions made, approaches rejected and mistakes found, without the user exporting anything.
+
+## Disk hygiene: leave nothing behind
+The user dislikes stray files (screenshots, one-off scripts, exports, backups) piling up.
+- Read in memory by default; pipe tool output instead of saving it.
+- A small temporary file is fine when it genuinely helps, but only in the system temp folder (`%TEMP%` / `$TMPDIR`), never in the project or Codex folders, and delete it before finishing.
+- Never create transcript exports, extracted copies of session files, or backups.
+- Anything meant to persist (a summary, a decision log) goes only where the user agrees: an existing repo doc or a claude.ai Project doc. Ask first.
+- Before finishing, confirm you left no new files besides what the user asked for (say so in one line if you created and removed temp files).
+
+## Get the tool
+`codex-chats` lives in the user's private GitHub repo `codex-chats` (static Windows exe in `bin/`, sources, docs, tests, this skill in `skill/SKILL.md`). Find it in this order:
+1. `$CODEX_CHATS` env var (full path to the exe).
+2. `codex-chats` on `PATH`.
+3. `~/codex-chats/bin/codex-chats.exe` (Windows: `$HOME\codex-chats\bin\codex-chats.exe`).
+4. Not found: ask the user before installing, then `gh repo clone codex-chats ~/codex-chats` (gh resolves the user's own repo), or `git clone` the URL they give. On non-Windows machines build it: `cd ~/codex-chats && ./build.sh`.
+If an existing clone is old (`codex-chats --version` below 1.1.0), suggest `git -C ~/codex-chats pull`.
+
+Run `codex-chats --help` once if unsure of options. Reference:
+```
+codex-chats list  [--search TEXT] [--project TEXT] [--all]    # newest first; Guardian reviews hidden unless --all
+codex-chats stats <chatId>                                     # folder, turns, sizes, date range
+codex-chats read  <chatId> [--users] [--commentary] [--turns A-B] [--offset N] [--max N]
+codex-chats grep  <text> [--id chatId] [--project TEXT] [--users] [--all] [--limit N]
+codex-chats files <chatId>
+```
+`--home DIR` overrides the Codex folder (default `%CODEX_HOME%` or `~/.codex`). `read` prints at most 60000 bytes per call; when cut, stderr gives the next `--offset`. Turn numbers (`T12`) count user messages; cite them.
+
+## Steps
+1. **Scope to the project.** Use the current repo/folder name (or a distinctive word from it) with `list --project <word>`. Chats migrated from another machine may record an older path; if the list looks incomplete, try other words or `list` without the filter and judge by titles.
+2. **Find the chat(s)** for the feature: `list --search <word>`; if titles don't reveal it, `grep <keyword> --project <word> --users --limit 20`. A feature often spans several chats. If two candidates are equally likely, ask the user once.
+3. **Size it:** `stats <id>`.
+4. **Read the user side first:** `read <id> --users`, paging with `--offset` until done. User messages carry decisions, corrections, complaints and "that broke" reports.
+5. **Read assistant replies selectively:** `read <id> --turns A-B` around turns with decisions, bugs, constraints or "done" reports; `grep <term> --id <id>` to jump to topics. Add `--commentary` only to see the agent's step-by-step reasoning about a failure.
+6. **Cross-check** with the project's own docs (`AGENTS.md`, `CLAUDE.md`, `README*`, `TODO*`, `FOLLOW_UPS*`, `IMPLEMENTATION*`, `docs/`, feature docs) and `git log --oneline -- <paths>` to see what was actually implemented and what is still open.
+7. **Summarize** concisely: feature goal; decisions and why; approaches rejected; bugs/mistakes found and their fixes; platform constraints learned; current state and open items; files/modules involved. Cite chat title + turn numbers + dates, and flag anything that exists only in chat and not in the docs.
+8. Offer (don't auto-do) to record durable findings in the repo docs or a claude.ai Project doc (`Projects` tool, e.g. `claude/history/<feature>.md`) — only with the user's OK.
+
+## No shell on the machine (Cowork with remote-device file tools only)
+1. `get_device_info`; if the Codex folder (e.g. `C:\Users\<user>\.codex`) or the folder holding the codex-chats repo isn't connected, `device_request_folder_access` for it.
+2. Stage the repo's `build.sh` and `src/` files into the cloud workspace and build there (`./build.sh`, Linux `cc`).
+3. Stage `.codex/session_index.jsonl`; `device_list_dir` recursive on `.codex/sessions` and `.codex/archived_sessions`; stage only files whose names contain the target chat id (batch small ones, stage files >60 MB alone; stage budget ~50 s; retry a timeout alone once). Staging keeps the folder layout; copies live only in the ephemeral cloud workspace.
+4. Run the Linux build with `--home <staged .codex>` and follow Steps 2–8.
+
+## Fallback when the repo isn't reachable (Python)
+Slower but needs no build. Requires Python 3.14+ (`compression.zstd`) or `pip install zstandard`. Write it to the system temp folder, run it, delete it afterwards. Find the chat id from `~/.codex/session_index.jsonl` (last row per id = title), then pass every file under `~/.codex/sessions` and `~/.codex/archived_sessions` whose name contains that id:
+```python
+# python reader.py FILE... [--users] [--commentary] [--turns A-B]
+import sys, json, io, re, os
+a=sys.argv[1:]; fl=lambda f: f in a
+rng=next((tuple(map(int,x.split('-'))) for x in a if re.fullmatch(r'\d+-\d+',x)),None)
+files={}
+for p in (x for x in a if not x.startswith('--') and not re.fullmatch(r'\d+-\d+',x)):
+    files.setdefault(os.path.basename(p).removesuffix('.zst'), p)   # skip duplicate copies
+def zopen(p):
+    try:
+        from compression import zstd; return zstd.ZstdFile(p)
+    except ImportError:
+        import zstandard; return zstandard.ZstdDecompressor().stream_reader(open(p,'rb'))
+def lines(p):
+    raw = zopen(p) if p.endswith('.zst') else open(p,'rb')
+    for l in io.TextIOWrapper(raw, encoding='utf-8-sig', errors='replace'):
+        if '"event_msg"' in l[:256]:
+            try: yield json.loads(l)
+            except ValueError: pass
+msgs=[]; seen=set()
+for k in sorted(files):
+    comp=[]; leg=[]
+    for e in lines(files[k]):
+        p=e.get('payload') or {}; t=p.get('type'); ts=e.get('timestamp','')[:16].replace('T',' ')+'Z'
+        if t in('user_message','agent_message') and isinstance(p.get('message'),str):
+            leg.append(('User' if t=='user_message' else 'Assistant',ts,p['message'])); continue
+        it=p.get('item') or {}
+        r={'UserMessage':'User','AgentMessage':'Assistant'}.get(it.get('type'))
+        if t!='item_completed' or not r or it.get('id') in seen: continue
+        seen.add(it.get('id')); c=it.get('content')
+        c=c if isinstance(c,str) else '\n'.join(x.get('text','[non-text content]') for x in (c or []) if isinstance(x,dict))
+        if r=='Assistant' and it.get('phase')=='commentary': r='Commentary'
+        if c.strip() or r=='User': comp.append((r,ts,c.strip() or '[no text]'))
+    msgs+=comp or leg
+turn=0
+for r,ts,c in msgs:
+    turn+= r=='User'
+    if (r=='Commentary' and not fl('--commentary')) or (fl('--users') and r!='User') or (rng and not rng[0]<=turn<=rng[1]): continue
+    c=re.sub(r'[\x00-\x08\x0b-\x1f\x7f]','?',c.replace('\r\n','\n').replace('\r','\n')); sys.stdout.write(f'## T{turn} {r} · {ts}\n\n{c}\n\n')
+```
+
+## Codex data format (for debugging)
+- Titles in `session_index.jsonl` (rows `{id, thread_name, updated_at}`; last row per id = current title).
+- Transcripts: `sessions/YYYY/MM/DD/` and `archived_sessions/`, files `rollout-<timestamp>-<chatId>.jsonl[.zst]`. Long chats continue in SEGMENTS `rollout-<ts>-<chatId>_<segmentId>.jsonl[.zst]`, each with different messages; read all in filename (= time) order. First UUID after the timestamp = chat id. Line 1 is `session_meta` (id, cwd).
+- Messages are `event_msg` lines: `item_completed` with item type `UserMessage`/`AgentMessage` (`phase: commentary` = progress notes), or legacy `user_message`/`agent_message`.
+- "Guardian review" chats are automatic safety checks — ignore. Import/migration folders may hold duplicate copies; the tool reads each segment name once.
+- The format is undocumented. If output looks wrong after a Codex update, run the repo's tests (`tests/run.sh <exe>`) and check `codex-chats files <id>`.
+
+## Known projects
+- GMT Beauty App (Windows PC "zorgs-asusduopro"): project `C:\Development\GMT Beauty App`, repo `gmt-beauty-app\` with `AGENTS.md`, `TODO.md`, `FOLLOW_UPS.md`, `IMPLEMENTATION.md`, `DEPLOYMENT.md`, `PROFESSIONAL_CUSTOMERS.md`, `docs\*.md`. Use `--project "gmt"` (older chats recorded `GMTBeautyApp`). Big chats: Prof Registration (~176 MB segment), Creating GMT BEAUTY app (250 turns), Secret Sale (233 turns; related: Plan Shopify store testing).
+
+## Notes
+- Context budget: a big chat can be ~60k chars of user text and ~150k of assistant text. Page and select; don't dump everything.
+- The exe reads a 77 MB chat in well under a second with ~15 MB RAM.

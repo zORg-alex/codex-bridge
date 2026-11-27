@@ -1,0 +1,10 @@
+chat:     11111111-1111-4111-8111-111111111111
+title:    Secret sale
+folder:   C:/Work/Shop App
+segments: 2 (201631 bytes on disk)
+turns:    3
+User            3 messages       129 chars
+Assistant       2 messages        97 chars
+Commentary      1 messages        29 chars
+first:    2026-01-02 10:00Z
+last:     2026-01-03 09:00Z
