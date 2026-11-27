@@ -15,10 +15,10 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
       - name: Build Linux and Windows binaries
         run: |
-          ./build.sh native
-          ./build.sh windows
+          sh ./build.sh native
+          sh ./build.sh windows
       - name: Test (Linux)
-        run: tests/run.sh "$PWD/bin/codex-chats"
+        run: bash tests/run.sh "$PWD/bin/codex-chats"
       - uses: actions/upload-artifact@v4
         with:
           name: codex-chats-windows
@@ -37,11 +37,11 @@ jobs:
           name: codex-chats-windows
           path: built
       - name: Test freshly built exe on Windows
-        run: tests/run.sh "$PWD/built/codex-chats.exe"
+        run: bash tests/run.sh "$PWD/built/codex-chats.exe"
       - name: Committed bin/codex-chats.exe matches this source
         run: |
           "$PWD/bin/codex-chats.exe" --version
-          tests/run.sh "$PWD/bin/codex-chats.exe"
+          bash tests/run.sh "$PWD/bin/codex-chats.exe"
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
