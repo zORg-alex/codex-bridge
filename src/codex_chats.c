@@ -2,7 +2,8 @@
  * codex-chats: read local Codex chat transcripts in memory and print the
  * conversation (user / assistant / optional commentary) to stdout.
  *
- * - Reads %CODEX_HOME% or %USERPROFILE%\.codex (override with --home DIR).
+ * - Reads %CODEX_HOME% or %USERPROFILE%\.codex (override with --home DIR, repeatable,
+ *   or a folder list in CODEX_CHATS_HOMES), merging chats found in several folders.
  * - Handles plain .jsonl and zstd-compressed .jsonl.zst session files.
  * - Joins every segment of a chat (rollout-<ts>-<chatId>[_<segmentId>].jsonl[.zst])
  *   in chronological order, de-duplicating copies of the same segment.
@@ -28,7 +29,8 @@
 #define SEP '/'
 #endif
 
-#define CODEX_CHATS_VERSION "1.1.0"
+#define CODEX_CHATS_VERSION "1.2.0"
+#define MAX_HOMES 16
 
 /* ---------- small helpers ---------- */
 
@@ -254,8 +256,8 @@ static int read_lines(const char *path, LineFn fn, void *ctx) {
 
 /* ---------- session discovery ---------- */
 
-typedef struct { char *path, *name; long long size; } Seg;
-typedef struct { char id[37]; char *title, *updated, *cwd; Seg *segs; size_t nseg, capseg; long long bytes; } Chat;
+typedef struct { char *path, *name; long long size; int home; } Seg;
+typedef struct { char id[37]; char *title, *updated, *cwd; Seg *segs; size_t nseg, capseg; long long bytes; unsigned homes; int title_home; } Chat;
 typedef struct { Chat *v; size_t n, cap; } Chats;
 typedef struct { char **v; size_t n, cap; } Strs;
 
@@ -302,9 +304,12 @@ static void walk(const char *dir, Strs *out, int depth) {
 
 static const char *base(const char *p) { const char *b = p; for (; *p; p++) if (*p == '/' || *p == '\\') b = p + 1; return b; }
 
-/* sort key: name without .zst; uncompressed first for equal names */
+typedef struct { char *path; int home; } FEnt;
+
+/* sort key: name without .zst; uncompressed first for equal names, then earlier --home first */
 static int seg_cmp(const void *a, const void *b) {
-    const char *x = base(*(char *const *)a), *y = base(*(char *const *)b);
+    const FEnt *fa = a, *fb = b;
+    const char *x = base(fa->path), *y = base(fb->path);
     size_t xl = strlen(x), yl = strlen(y);
     int xz = xl > 4 && !strcmp(x + xl - 4, ".zst"), yz = yl > 4 && !strcmp(y + yl - 4, ".zst");
     size_t xk = xl - (xz ? 4 : 0), yk = yl - (yz ? 4 : 0);
@@ -312,7 +317,8 @@ static int seg_cmp(const void *a, const void *b) {
     int c = memcmp(x, y, m);
     if (c) return c;
     if (xk != yk) return xk < yk ? -1 : 1;
-    return xz - yz;
+    if (xz != yz) return xz - yz;
+    return fa->home - fb->home;
 }
 
 static Chat *find_chat(Chats *cs, const char *id) {
@@ -320,7 +326,9 @@ static Chat *find_chat(Chats *cs, const char *id) {
     return NULL;
 }
 
-typedef struct { Chats *cs; } IdxCtx;
+typedef struct { Chats *cs; int home; } IdxCtx;
+/* Within one index the last row wins. Across folders, a row only replaces a title
+   from an earlier folder when its updated_at is not older. */
 static int index_line(const char *l, size_t n, void *vctx) {
     IdxCtx *c = vctx;
     J *j = jparse(l, n);
@@ -328,8 +336,8 @@ static int index_line(const char *l, size_t n, void *vctx) {
     const char *id = jgets(j, "id"), *t = jgets(j, "thread_name"), *u = jgets(j, "updated_at");
     if (id && strlen(id) == 36) {
         Chat *ch = find_chat(c->cs, id);
-        if (ch) {
-            if (t && *t) { free(ch->title); ch->title = xstrdup(t); }
+        if (ch && (!ch->updated || ch->title_home == c->home || (u && strcmp(u, ch->updated) >= 0))) {
+            if (t && *t) { free(ch->title); ch->title = xstrdup(t); ch->title_home = c->home; }
             if (u) { free(ch->updated); ch->updated = xstrdup(u); }
         }
     }
@@ -337,41 +345,65 @@ static int index_line(const char *l, size_t n, void *vctx) {
     return 0;
 }
 
-static void load_chats(const char *home, Chats *cs) {
-    Strs files = {0};
-    const char *subs[] = { "sessions", "archived_sessions" };
-    for (int i = 0; i < 2; i++) {
-        size_t L = strlen(home) + 32; char *d = xmalloc(L);
-        snprintf(d, L, "%s%c%s", home, SEP, subs[i]);
-        walk(d, &files, 0); free(d);
+static void load_chats(const char *const *homes, int nh, Chats *cs) {
+    FEnt *files = NULL; size_t nf = 0;
+    for (int h = 0; h < nh; h++) {
+        Strs found = {0};
+        const char *subs[] = { "sessions", "archived_sessions" };
+        for (int i = 0; i < 2; i++) {
+            size_t L = strlen(homes[h]) + 32; char *d = xmalloc(L);
+            snprintf(d, L, "%s%c%s", homes[h], SEP, subs[i]);
+            walk(d, &found, 0); free(d);
+        }
+        if (!found.n && nh > 1) fprintf(stderr, "warning: no Codex session files found under %s\n", homes[h]);
+        files = xrealloc(files, (nf + found.n) * sizeof(FEnt));
+        for (size_t i = 0; i < found.n; i++) { files[nf].path = found.v[i]; files[nf].home = h; nf++; }
+        free(found.v);
     }
-    if (!files.n) { fprintf(stderr, "No Codex session files found under %s\n", home); exit(2); }
-    qsort(files.v, files.n, sizeof(char *), seg_cmp);
+    if (!nf) {
+        if (nh == 1) fprintf(stderr, "No Codex session files found under %s\n", homes[0]);
+        else fprintf(stderr, "No Codex session files found under any of the %d folders\n", nh);
+        exit(2);
+    }
+    qsort(files, nf, sizeof(FEnt), seg_cmp);
     const char *prev = NULL; size_t prevk = 0;
-    for (size_t i = 0; i < files.n; i++) {
-        const char *nm = base(files.v[i]);
+    for (size_t i = 0; i < nf; i++) {
+        const char *nm = base(files[i].path);
         size_t nl = strlen(nm), k = nl - ((nl > 4 && !strcmp(nm + nl - 4, ".zst")) ? 4 : 0);
         char id[37];
-        if (prev && prevk == k && !memcmp(prev, nm, k)) { free(files.v[i]); continue; } /* duplicate copy */
-        if (!chat_id_from_name(nm, id)) { free(files.v[i]); continue; }
+        if (prev && prevk == k && !memcmp(prev, nm, k)) { free(files[i].path); continue; } /* duplicate copy */
+        if (!chat_id_from_name(nm, id)) { free(files[i].path); continue; }
         prev = nm; prevk = k;
         Chat *ch = find_chat(cs, id);
         if (!ch) {
             if (cs->n == cs->cap) { cs->cap = cs->cap ? cs->cap * 2 : 64; cs->v = xrealloc(cs->v, cs->cap * sizeof(Chat)); }
-            ch = &cs->v[cs->n++]; memset(ch, 0, sizeof *ch); memcpy(ch->id, id, 37);
+            ch = &cs->v[cs->n++]; memset(ch, 0, sizeof *ch); memcpy(ch->id, id, 37); ch->title_home = -1;
         }
-        struct stat st; long long sz = stat(files.v[i], &st) == 0 ? (long long)st.st_size : 0;
+        struct stat st; long long sz = stat(files[i].path, &st) == 0 ? (long long)st.st_size : 0;
         if (ch->nseg == ch->capseg) { ch->capseg = ch->capseg ? ch->capseg * 2 : 4; ch->segs = xrealloc(ch->segs, ch->capseg * sizeof(Seg)); }
-        ch->segs[ch->nseg].path = files.v[i]; ch->segs[ch->nseg].name = (char *)nm; ch->segs[ch->nseg].size = sz; ch->nseg++;
+        Seg *s = &ch->segs[ch->nseg++];
+        s->path = files[i].path; s->name = (char *)nm; s->size = sz; s->home = files[i].home;
         ch->bytes += sz;
+        ch->homes |= 1u << files[i].home;
     }
-    free(files.v);
-    size_t L = strlen(home) + 32; char *idx = xmalloc(L);
-    snprintf(idx, L, "%s%csession_index.jsonl", home, SEP);
-    FILE *f = fopen(idx, "rb");
-    if (f) { fclose(f); IdxCtx c = { cs }; read_lines(idx, index_line, &c); }
-    free(idx);
+    free(files);
+    for (int h = 0; h < nh; h++) {
+        size_t L = strlen(homes[h]) + 32; char *idx = xmalloc(L);
+        snprintf(idx, L, "%s%csession_index.jsonl", homes[h], SEP);
+        FILE *f = fopen(idx, "rb");
+        if (f) { fclose(f); IdxCtx c = { cs, h }; read_lines(idx, index_line, &c); }
+        free(idx);
+    }
     for (size_t i = 0; i < cs->n; i++) if (!cs->v[i].title) cs->v[i].title = xstrdup("Untitled");
+}
+
+/* "1", "2", "1+2": which --home folders hold a chat's segments (1-based). */
+static const char *homes_label(unsigned mask) {
+    static char b[64];
+    size_t n = 0; b[0] = 0;
+    for (int h = 0; h < MAX_HOMES; h++)
+        if (mask & (1u << h)) n += (size_t)snprintf(b + n, sizeof b - n, "%s%d", n ? "+" : "", h + 1);
+    return b;
 }
 
 /* Working directory recorded in the chat's last segment header (session_meta). */
@@ -519,7 +551,7 @@ static void usage(void) {
     fputs(
 "codex-chats - read local Codex chats in memory (no files written)\n"
 "\n"
-"usage: codex-chats [--home DIR] <command> [options]\n"
+"usage: codex-chats [--home DIR]... <command> [options]\n"
 "  list  [--search TEXT] [--project TEXT] [--all]\n"
 "                                          chats, newest first (Guardian reviews hidden unless --all);\n"
 "                                          --project matches the chat's recorded working folder\n"
@@ -533,7 +565,12 @@ static void usage(void) {
 "\n"
 "  --version\n"
 "\n"
-"Default home: %CODEX_HOME% or %USERPROFILE%\\.codex (Linux/macOS: $CODEX_HOME or ~/.codex)\n"
+"--home may be repeated to merge chats from several Codex folders (e.g. a Windows\n"
+"drive mounted on Linux). Without --home: the folders listed in CODEX_CHATS_HOMES\n"
+"(separated by ';', or also ':' outside Windows), else %CODEX_HOME% or\n"
+"%USERPROFILE%\\.codex (Linux/macOS: $CODEX_HOME or ~/.codex).\n"
+"With several folders, list shows a 'home' column (1 = first folder) and the\n"
+"first folder wins when the same session file exists in more than one.\n"
 "Reads only; never writes files.\n", stderr);
 }
 
@@ -552,12 +589,16 @@ int main(int argc, char **argv) {
     _setmode(_fileno(stdout), _O_BINARY);
     SetConsoleOutputCP(CP_UTF8);
 #endif
-    const char *home = NULL, *cmd = NULL, *arg = NULL, *search = NULL, *idopt = NULL, *project = NULL;
+    const char *homes[MAX_HOMES]; int nh = 0;
+    const char *cmd = NULL, *arg = NULL, *search = NULL, *idopt = NULL, *project = NULL;
     int all = 0, users = 0, commentary = 0, ta = 0, tb = 0, has_turns = 0, limit = 50;
     long long offset = 0, maxc = 60000;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
-        if (!strcmp(a, "--home") && i + 1 < argc) home = argv[++i];
+        if (!strcmp(a, "--home") && i + 1 < argc) {
+            if (nh == MAX_HOMES) { fprintf(stderr, "at most %d --home folders\n", MAX_HOMES); return 2; }
+            homes[nh++] = argv[++i];
+        }
         else if (!strcmp(a, "--search") && i + 1 < argc) search = argv[++i];
         else if (!strcmp(a, "--id") && i + 1 < argc) idopt = argv[++i];
         else if (!strcmp(a, "--project") && i + 1 < argc) project = argv[++i];
@@ -579,24 +620,42 @@ int main(int argc, char **argv) {
     if (!cmd) { usage(); return 2; }
 
     char homebuf[4096];
-    if (!home) {
+    const char *hl = getenv("CODEX_CHATS_HOMES");
+    if (!nh && hl && *hl) {
+#ifdef _WIN32
+        const char *seps = ";";
+#else
+        const char *seps = ";:";
+#endif
+        char *list = xstrdup(hl);
+        for (char *t = strtok(list, seps); t; t = strtok(NULL, seps)) {
+            if (!*t) continue;
+            if (nh == MAX_HOMES) { fprintf(stderr, "at most %d folders in CODEX_CHATS_HOMES\n", MAX_HOMES); return 2; }
+            homes[nh++] = t; /* list stays allocated for the life of the process */
+        }
+    }
+    if (!nh) {
         const char *ch = getenv("CODEX_HOME");
-        if (ch && *ch) home = ch;
+        if (ch && *ch) homes[nh++] = ch;
         else {
             const char *up = getenv("USERPROFILE");
             if (!up || !*up) up = getenv("HOME");
             if (!up) { fprintf(stderr, "Set --home\n"); return 2; }
             snprintf(homebuf, sizeof homebuf, "%s%c.codex", up, SEP);
-            home = homebuf;
+            homes[nh++] = homebuf;
         }
     }
 
     Chats cs = {0};
-    load_chats(home, &cs);
+    load_chats(homes, nh, &cs);
     qsort(cs.v, cs.n, sizeof(Chat), chat_recent_cmp);
 
     if (!strcmp(cmd, "list")) {
-        printf("%-36s  %-16s  %4s  %7s  %-20s  %s\n", "id", "last segment", "segs", "size", "project", "title");
+        if (nh > 1) {
+            for (int h = 0; h < nh; h++) printf("# home %d: %s\n", h + 1, homes[h]);
+            printf("%-36s  %-16s  %4s  %-5s  %7s  %-20s  %s\n", "id", "last segment", "segs", "home", "size", "project", "title");
+        } else
+            printf("%-36s  %-16s  %4s  %7s  %-20s  %s\n", "id", "last segment", "segs", "size", "project", "title");
         for (size_t i = 0; i < cs.n; i++) {
             Chat *c = &cs.v[i];
             if (!all && !strcmp(c->title, "Guardian review")) continue;
@@ -606,7 +665,10 @@ int main(int argc, char **argv) {
             human_size(c->bytes, sz, sizeof sz);
             const char *ln = last_seg_name(c);
             if (strlen(ln) >= 24) { memcpy(when, ln + 8, 16); when[10] = ' '; when[13] = ':'; }
-            printf("%-36s  %-16s  %4zu  %7s  %-20.20s  %s\n", c->id, when, c->nseg, sz, last_component(chat_cwd(c)), c->title);
+            if (nh > 1)
+                printf("%-36s  %-16s  %4zu  %-5s  %7s  %-20.20s  %s\n", c->id, when, c->nseg, homes_label(c->homes), sz, last_component(chat_cwd(c)), c->title);
+            else
+                printf("%-36s  %-16s  %4zu  %7s  %-20.20s  %s\n", c->id, when, c->nseg, sz, last_component(chat_cwd(c)), c->title);
         }
         return 0;
     }
@@ -667,6 +729,7 @@ int main(int argc, char **argv) {
         int turns = 0;
         for (size_t i = 0; i < m.n; i++) { cnt[m.v[i].role]++; chars[m.v[i].role] += strlen(m.v[i].text); if (m.v[i].turn > turns) turns = m.v[i].turn; }
         printf("chat:     %s\ntitle:    %s\nfolder:   %s\nsegments: %zu (%lld bytes on disk)\nturns:    %d\n", c->id, c->title, chat_cwd(c), c->nseg, c->bytes, turns);
+        if (nh > 1) printf("homes:    %s\n", homes_label(c->homes));
         for (int r = 0; r < 3; r++) printf("%-10s %6zu messages %9zu chars\n", role_name[r], cnt[r], chars[r]);
         if (m.n) printf("first:    %s\nlast:     %s\n", m.v[0].ts, m.v[m.n - 1].ts);
         return 0;
