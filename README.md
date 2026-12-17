@@ -27,6 +27,7 @@ stats <chatId>                                     folder, turns, message/char c
 read  <chatId> [--users] [--commentary] [--turns A-B] [--offset N] [--max N]
 grep  <text> [--id chatId] [--project TEXT] [--users] [--commentary] [--all] [--limit N]
 files <chatId>                                     the segment files behind a chat
+handoff <chatId> <task|-> [--via app|exec] [--wake link|resume|none] [--if-busy wait|queue|fail] [--no-wait] [--timeout MIN] [--callback CMD] [--detach] [--from NAME] [--read-only] [--model M] [--codex PATH] [--verbose] [--dry-run]
 --version
 ```
 
@@ -54,12 +55,41 @@ codex-chats read  01a1e928-7f45-7981-8604-5f96b2f8fd1b --turns 4-8
 
 Output of `read` is Markdown: `## T<turn> <Role> · <UTC time>` headings followed by the message text.
 
+## Handoff: send work to an existing Codex chat
+
+`handoff` gives a task to the Codex chat that already knows the feature, so another agent (e.g. Claude Code) can delegate work that needs that chat's context or Codex-only tools, and get the result back.
+
+```powershell
+codex-chats handoff 01a269c2-a43b-7851-b0af-923886e9bf8a "Fix the failing retry test and commit."
+Get-Content task.md -Raw | codex-chats handoff <chatId> -              # long or multi-line task on stdin
+codex-chats handoff <chatId> - --detach --callback "notify.cmd"        # return at once; callback gets the report
+```
+
+**`--via app` (default)** goes through the Codex desktop app, so it works while the chat is open there and you can watch the turn live:
+1. `codex queue --thread <chatId> --message <task>` queues the message for the chat.
+2. Opening `codex://threads/wake/<chatId>` tells the app to run queued messages (`--wake link`, Windows default). `--wake resume` uses `codex queue --resume` on a local app-server daemon (default elsewhere); `--wake none` leaves it queued until the chat is next opened.
+3. Each message carries a tag (`Handoff [hid-…]`). The tool watches the chat's session files for that `UserMessage`, takes its `turn_id`, and returns that turn's `task_complete` `last_agent_message`.
+
+Before queueing, if the chat has a turn running (a `task_started` without its `task_complete`), the tool waits for it to finish (`--if-busy wait`, default). The Codex app steers a message queued mid-turn into the running turn, which derails that work. `--if-busy queue` sends anyway; `--if-busy fail` gives up. A message the user is still typing can't be detected. `--timeout MIN` (default 120); `--no-wait` returns after queueing. The turn uses the chat's own model and sandbox settings.
+
+**`--via exec`** runs `codex exec resume <chatId> -` headless in the chat's recorded folder (no app needed). Sandbox `workspace-write` unless `--read-only`; `--model M` overrides the model. Fails with "already has an active writer" while the Codex app has the chat loaded.
+
+Common options:
+- The task is wrapped in a short header naming the sender (`--from NAME`) and asking for a final report.
+- Output: the report on stdout; exit 0 on success, 1 on failure, timeout or abort. Progress stays in memory (shown with `--verbose`; on `exec` failures the last 4 KB of Codex's log are included).
+- `--callback CMD`: afterwards runs `CMD` through the shell (`cmd /c` / `sh -c`) with the report on stdin and `CODEX_HANDOFF_CHAT`, `CODEX_HANDOFF_TITLE`, `CODEX_HANDOFF_FOLDER`, `CODEX_HANDOFF_EXIT` set.
+- `--detach` (needs `--callback`): runs the whole handoff in a background process and returns immediately.
+- `--dry-run` prints what would run, without running it.
+- Codex CLI lookup: `--codex PATH`, `%CODEX_EXE%`, `codex` on `PATH`, then the desktop app's bundled `%LOCALAPPDATA%\OpenAI\Codex\bin\*\codex.exe` (newest).
+- From Windows PowerShell 5.1, pass tasks containing `"` through stdin (`-`): 5.1 does not escape embedded quotes for native programs.
+
 ## How Codex stores chats (as of late 2026)
 
 - `sessions/YYYY/MM/DD/` and `archived_sessions/` hold `rollout-<timestamp>-<chatId>.jsonl[.zst]`.
 - Long chats continue in further segment files `rollout-<timestamp>-<chatId>_<segmentId>.jsonl[.zst]`; each segment has different messages. The first UUID after the timestamp is the chat id.
 - Line 1 of each file is `session_meta` (chat id, working folder). Messages are `event_msg` lines: `item_completed` with item type `UserMessage` / `AgentMessage` (`phase: "commentary"` marks progress notes), or the older `user_message` / `agent_message`.
 - `session_index.jsonl` maps chat ids to titles; the last row for an id wins.
+- Turn boundaries are `event_msg` lines `task_started` (with `turn_attribution.turn_trigger`: `composer`, `queue`, ...) and `task_complete` (with `last_agent_message`).
 
 This is an undocumented format and may change between Codex versions; the fixtures in `tests/` pin the behaviour this tool relies on.
 
@@ -72,7 +102,7 @@ sh ./build.sh            # native build -> bin/codex-chats (or .exe under MinGW/
 sh ./build.sh windows    # cross-compile from Linux -> bin/codex-chats.exe (x86_64-w64-mingw32-gcc)
 CC="zig cc" sh ./build.sh
 ```
-MSVC is not supported (uses `dirent.h`); use MinGW, MSYS2, zig or WSL.
+With MSVC (Visual Studio / Build Tools 2022): run `build.cmd` (finds `vcvars64.bat` itself; object files go to `%TEMP%` and are removed).
 
 ## Test
 
@@ -94,7 +124,8 @@ src/codex_chats.c       the tool
 src/zstd/               vendored zstd decoder (BSD, see src/zstd/LICENSE)
 tests/                  fixtures, expected output, run.sh
 skill/SKILL.md          Claude skill
-build.sh                build script
+build.sh                build script (gcc/clang/zig/MinGW)
+build.cmd               build script (MSVC)
 .github/workflows/      CI + release
 ```
 

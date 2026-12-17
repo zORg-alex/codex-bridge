@@ -5,3 +5,4 @@
 tests/**   text eol=lf
 *.zst      binary
 *.exe      binary
+*.cmd      text eol=crlf

@@ -1,0 +1,18 @@
+chat:     11111111-1111-4111-8111-111111111111
+title:    Secret sale
+folder:   C:/Work/Shop App
+via:      app (codex queue + wake link)
+codex:    codex-test
+args:     queue --thread 11111111-1111-4111-8111-111111111111 --message <prompt>
+wake:     link
+if busy:  wait
+wait:     yes
+callback: cat
+detach:   no
+--- prompt ---
+Handoff [hid-dryrun] from Tester (sent with `codex-chats handoff`; the sender waits for your final message and cannot answer questions mid-task: make reasonable choices and note them).
+
+Fix the retry bug.
+
+When done, end with a short report: what you changed (files, commits), how you verified it, and what is still open.
+--- stderr ---

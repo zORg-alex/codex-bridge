@@ -16,12 +16,13 @@ The user dislikes stray files (screenshots, one-off scripts, exports, backups) p
 - Before finishing, confirm you left no new files besides what the user asked for (say so in one line if you created and removed temp files).
 
 ## Get the tool
-`codex-chats` lives in the user's private GitHub repo `codex-chats` (static Windows exe in `bin/`, sources, docs, tests, this skill in `skill/SKILL.md`). Find it in this order:
+`codex-chats` lives in the user's PRIVATE GitHub repo `zORg-alex/codex-chats-cli-reader` (static Windows exe in `bin/` and in the Releases, sources, docs, tests, this skill in `skill/SKILL.md`). Find it in this order:
 1. `$CODEX_CHATS` env var (full path to the exe).
 2. `codex-chats` on `PATH`.
 3. `~/codex-chats/bin/codex-chats.exe` (Windows: `$HOME\codex-chats\bin\codex-chats.exe`).
-4. Not found: ask the user before installing, then `gh repo clone codex-chats ~/codex-chats` (gh resolves the user's own repo), or `git clone` the URL they give. On non-Windows machines build it: `cd ~/codex-chats && ./build.sh`.
-If an existing clone is old (`codex-chats --version` below 1.1.0), suggest `git -C ~/codex-chats pull`.
+4. A local clone: on the user's main PC it is `C:\Shared\Documents\Projects\codex-chats-cli-reader` (exe in `bin\`).
+5. Not found: do NOT try to clone it yourself. The repo is private and you usually have no credentials (plain `git clone` answers "Repository not found", and `gh` may not be installed). Stop and ask the user to either download the latest release exe from https://github.com/zORg-alex/codex-chats-cli-reader/releases into `~/codex-chats/bin/` (create that folder for them first and give its full path), or clone the repo and tell you where. On non-Windows machines build it from a clone: `./build.sh`.
+If the exe is old (`codex-chats --version` below 1.1.0), suggest a newer release or `git pull` in the clone.
 
 Run `codex-chats --help` once if unsure of options. Reference:
 ```
@@ -30,6 +31,9 @@ codex-chats stats <chatId>                                     # folder, turns, 
 codex-chats read  <chatId> [--users] [--commentary] [--turns A-B] [--offset N] [--max N]
 codex-chats grep  <text> [--id chatId] [--project TEXT] [--users] [--all] [--limit N]
 codex-chats files <chatId>
+```
+```
+codex-chats handoff <chatId> <task|-> [--via app|exec] [--if-busy wait|queue|fail] [--no-wait] [--timeout MIN] [--callback CMD] [--detach] [--from NAME] [--dry-run]
 ```
 `--home DIR` overrides the Codex folder (default `%CODEX_HOME%` or `~/.codex`). `read` prints at most 60000 bytes per call; when cut, stderr gives the next `--offset`. Turn numbers (`T12`) count user messages; cite them.
 
@@ -42,6 +46,15 @@ codex-chats files <chatId>
 6. **Cross-check** with the project's own docs (`AGENTS.md`, `CLAUDE.md`, `README*`, `TODO*`, `FOLLOW_UPS*`, `IMPLEMENTATION*`, `docs/`, feature docs) and `git log --oneline -- <paths>` to see what was actually implemented and what is still open.
 7. **Summarize** concisely: feature goal; decisions and why; approaches rejected; bugs/mistakes found and their fixes; platform constraints learned; current state and open items; files/modules involved. Cite chat title + turn numbers + dates, and flag anything that exists only in chat and not in the docs.
 8. Offer (don't auto-do) to record durable findings in the repo docs or a claude.ai Project doc (`Projects` tool, e.g. `claude/history/<feature>.md`) — only with the user's OK.
+
+## Handing work to a Codex chat
+Use when the user asks to send a task to Codex, or work needs the Codex chat that built a feature (its context or Codex-only tools). Needs version 1.2.0+.
+1. Find the chat as in Steps 1–2 and confirm with the user which chat gets the task, unless they named it. Say what you will send.
+2. Write a self-contained task: goal, what is known (files, symptoms, what you already ruled out), what "done" means, and how to verify. Codex runs non-interactively and cannot ask questions.
+3. `codex-chats handoff <chatId> --dry-run "<task>"` once if unsure what will run (folder, sandbox, Codex path).
+4. Send it with the task on stdin (safe for quotes and non-ASCII text), from the Bash tool with a heredoc: `codex-chats handoff <chatId> - --from "Claude Code" <<'EOF' ... EOF`. The default `--via app` queues the message in the Codex desktop app (`codex queue` + `codex://threads/wake/<id>`): it works while the chat is open there, the user sees it live, and it runs with the chat's own settings. A message queued while a turn is running gets steered into that turn and derails it, so by default (`--if-busy wait`) the tool waits for the running turn to finish before queueing. It cannot see a message the user is still typing, so when the user is active in that chat, ask before sending. `--via exec` is the headless fallback (no app; `--read-only` / `--model` apply), but it fails while the app has the chat loaded ("already has an active writer").
+5. It waits for that turn to finish (up to `--timeout`, default 120 min), which can take many minutes: run it as a background command (`run_in_background`) so its exit notifies you; that is your callback. `--callback CMD` (report on stdin, `CODEX_HANDOFF_*` env vars) is for other consumers; `--detach` needs `--callback` and returns immediately; `--no-wait` only queues.
+6. The report is Codex's own claim: check `git log`/diff in its folder before telling the user it is done. On timeout, read the chat (`read <id> --turns N`) to see where it stands.
 
 ## No shell on the machine (Cowork with remote-device file tools only)
 1. `get_device_info`; if the Codex folder (e.g. `C:\Users\<user>\.codex`) or the folder holding the codex-chats repo isn't connected, `device_request_folder_access` for it.
@@ -98,6 +111,7 @@ for r,ts,c in msgs:
 - Messages are `event_msg` lines: `item_completed` with item type `UserMessage`/`AgentMessage` (`phase: commentary` = progress notes), or legacy `user_message`/`agent_message`.
 - "Guardian review" chats are automatic safety checks — ignore. Import/migration folders may hold duplicate copies; the tool reads each segment name once.
 - The format is undocumented. If output looks wrong after a Codex update, run the repo's tests (`tests/run.sh <exe>`) and check `codex-chats files <id>`.
+- ChatGPT chats inside Codex app projects (sidebar entries with `kind: "chatgpt"`, ids like `6ad130c6-20f8-83eb-...`) are NOT stored locally: no rollout file, no `session_index.jsonl` row, so `list`/`grep` cannot find them. Their titles appear only in the app's cached thread lists inside `thread_history_1.sqlite` (`"kind":"chatgpt"...,"title":"..."`), plus any excerpt another Codex session fetched with the app's thread-reading tool (limited turns and characters). If the user names a chat the tool can't find, check that file for the title (`grep -a`, read-only) to confirm it is a ChatGPT chat, say so, and ask the user to paste or share its content (or open it in Codex and have Codex summarise it). Don't keep hunting through other Codex files.
 
 ## Known projects
 - GMT Beauty App (Windows PC "zorgs-asusduopro"): project `C:\Development\GMT Beauty App`, repo `gmt-beauty-app\` with `AGENTS.md`, `TODO.md`, `FOLLOW_UPS.md`, `IMPLEMENTATION.md`, `DEPLOYMENT.md`, `PROFESSIONAL_CUSTOMERS.md`, `docs\*.md`. Use `--project "gmt"` (older chats recorded `GMTBeautyApp`). Big chats: Prof Registration (~176 MB segment), Creating GMT BEAUTY app (250 turns), Secret Sale (233 turns; related: Plan Shopify store testing).

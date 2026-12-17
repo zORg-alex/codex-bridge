@@ -7,8 +7,8 @@ set -e
 cd "$(dirname "$0")"
 mkdir -p bin
 case "${1:-native}" in
-  windows) CC=${CC:-x86_64-w64-mingw32-gcc}; OUT=bin/codex-chats.exe; EXTRA="-static" ;;
-  native)  CC=${CC:-cc}; case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) OUT=bin/codex-chats.exe; EXTRA="-static";; *) OUT=bin/codex-chats; EXTRA="";; esac ;;
+  windows) CC=${CC:-x86_64-w64-mingw32-gcc}; OUT=bin/codex-chats.exe; EXTRA="-static -lshell32" ;;
+  native)  CC=${CC:-cc}; case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) OUT=bin/codex-chats.exe; EXTRA="-static -lshell32";; *) OUT=bin/codex-chats; EXTRA="";; esac ;;
   *) echo "usage: ./build.sh [native|windows]"; exit 2 ;;
 esac
 $CC -O2 -s -std=c11 -D_GNU_SOURCE -DZSTD_DISABLE_ASM -DZSTD_LEGACY_SUPPORT=0 -DZSTD_MULTITHREAD=0 \

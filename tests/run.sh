@@ -34,4 +34,6 @@ check read_off    read $A --offset 60 --max 60
 check grep        grep "25 active"
 check grep_proj   grep draft --project blog
 check files       files $A
+check handoff_dry handoff $A "Fix the retry bug." --from Tester --callback "cat" --wake link --codex codex-test --dry-run
+check handoff_exec handoff $A "Review only." --via exec --read-only --codex codex-test --dry-run
 exit $fail

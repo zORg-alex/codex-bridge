@@ -16,19 +16,49 @@
 #include <string.h>
 #include <ctype.h>
 #include <sys/stat.h>
+#ifndef _MSC_VER
 #include <dirent.h>
+#endif
 #include "zstd.h"
 
 #ifdef _WIN32
 #include <io.h>
 #include <fcntl.h>
 #include <windows.h>
+#include <shellapi.h>
 #define SEP '\\'
+#ifdef _MSC_VER /* MSVC has no dirent.h: minimal opendir/readdir over FindFirstFileA */
+#ifndef S_ISDIR
+#define S_ISDIR(m) (((m) & _S_IFMT) == _S_IFDIR)
+#endif
+struct dirent { char d_name[MAX_PATH]; };
+typedef struct { HANDLE h; WIN32_FIND_DATAA fd; int first; struct dirent e; } DIR;
+static DIR *opendir(const char *path) {
+    char pat[MAX_PATH + 4]; snprintf(pat, sizeof pat, "%s\\*", path);
+    DIR *d = calloc(1, sizeof *d);
+    if (!d) return NULL;
+    d->h = FindFirstFileA(pat, &d->fd);
+    if (d->h == INVALID_HANDLE_VALUE) { free(d); return NULL; }
+    d->first = 1; return d;
+}
+static struct dirent *readdir(DIR *d) {
+    if (!d->first && !FindNextFileA(d->h, &d->fd)) return NULL;
+    d->first = 0;
+    strncpy(d->e.d_name, d->fd.cFileName, MAX_PATH - 1);
+    return &d->e;
+}
+static int closedir(DIR *d) { FindClose(d->h); free(d); return 0; }
+#endif
 #else
+#include <unistd.h>
+#include <poll.h>
+#include <signal.h>
+#include <sys/wait.h>
 #define SEP '/'
 #endif
+#include <time.h>
 
-#define CODEX_CHATS_VERSION "1.1.0"
+#define CODEX_CHATS_VERSION "1.2.0"
 
 /* ---------- small helpers ---------- */
 
@@ -315,6 +345,15 @@ static int seg_cmp(const void *a, const void *b) {
     return xz - yz;
 }
 
+static void free_chats(Chats *cs) {
+    for (size_t i = 0; i < cs->n; i++) {
+        Chat *c = &cs->v[i];
+        free(c->title); free(c->updated); free(c->cwd);
+        for (size_t s = 0; s < c->nseg; s++) free(c->segs[s].path); /* name points into path */
+        free(c->segs);
+    }
+    free(cs->v); memset(cs, 0, sizeof *cs);
+}
 static Chat *find_chat(Chats *cs, const char *id) {
     for (size_t i = 0; i < cs->n; i++) if (!strcmp(cs->v[i].id, id)) return &cs->v[i];
     return NULL;
@@ -506,6 +545,434 @@ static void load_messages(Chat *ch, Msgs *all) {
     free(seen.v);
 }
 
+/* ---------- handoff: send a task to an existing chat via `codex exec resume` ---------- */
+
+typedef struct {
+    const char *task, *from, *callback, *codex, *model, *via, *wake;
+    const char *if_busy;
+    int read_only, verbose, dry_run, detach, no_wait, timeout_min;
+} Handoff;
+
+static char *handoff_prompt(const Handoff *h, const char *tag) {
+    Buf b = {0};
+    buf_adds(&b, "Handoff "); buf_adds(&b, tag);
+    if (h->from) { buf_adds(&b, " from "); buf_adds(&b, h->from); }
+    buf_adds(&b, " (sent with `codex-chats handoff`; the sender waits for your final message and cannot answer questions "
+                 "mid-task: make reasonable choices and note them).\n\n");
+    buf_adds(&b, h->task);
+    buf_adds(&b, "\n\nWhen done, end with a short report: what you changed (files, commits), how you verified it, and what is still open.");
+    return b.p;
+}
+
+static char *read_all_stdin(void) {
+    Buf b = {0}; char tmp[65536]; size_t n;
+#ifdef _WIN32
+    _setmode(_fileno(stdin), _O_BINARY);
+#endif
+    while ((n = fread(tmp, 1, sizeof tmp, stdin)) > 0) buf_add(&b, tmp, n);
+    if (!b.p) buf_add(&b, "", 0);
+    return b.p;
+}
+
+static void run_callback(const Handoff *h, const Chat *c, const char *folder, int code, const char *report) {
+    if (!h->callback) return;
+    char num[16]; snprintf(num, sizeof num, "%d", code);
+#ifdef _WIN32
+    SetEnvironmentVariableA("CODEX_HANDOFF_CHAT", c->id);
+    SetEnvironmentVariableA("CODEX_HANDOFF_TITLE", c->title);
+    SetEnvironmentVariableA("CODEX_HANDOFF_FOLDER", folder);
+    SetEnvironmentVariableA("CODEX_HANDOFF_EXIT", num);
+    _putenv_s("CODEX_HANDOFF_CHAT", c->id); _putenv_s("CODEX_HANDOFF_TITLE", c->title);
+    _putenv_s("CODEX_HANDOFF_FOLDER", folder); _putenv_s("CODEX_HANDOFF_EXIT", num);
+    FILE *p = _popen(h->callback, "wb");
+#else
+    setenv("CODEX_HANDOFF_CHAT", c->id, 1); setenv("CODEX_HANDOFF_TITLE", c->title, 1);
+    setenv("CODEX_HANDOFF_FOLDER", folder, 1); setenv("CODEX_HANDOFF_EXIT", num, 1);
+    FILE *p = popen(h->callback, "w");
+#endif
+    if (!p) { fprintf(stderr, "could not run callback: %s\n", h->callback); return; }
+    fputs(report, p);
+#ifdef _WIN32
+    int rc = _pclose(p);
+#else
+    int rc = pclose(p);
+#endif
+    if (rc) fprintf(stderr, "callback exited with %d\n", rc);
+}
+
+#ifdef _WIN32
+static wchar_t *to_w(const char *s) {
+    int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    wchar_t *w = xmalloc((size_t)n * sizeof(wchar_t));
+    MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n);
+    return w;
+}
+static char *from_w(const wchar_t *w) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+    char *s = xmalloc((size_t)n);
+    WideCharToMultiByte(CP_UTF8, 0, w, -1, s, n, NULL, NULL);
+    return s;
+}
+/* Append one argument quoted for CommandLineToArgvW / the MSVC runtime. */
+static void quote_arg(Buf *b, const char *a) {
+    if (*a && !strpbrk(a, " \t\n\v\"")) { buf_adds(b, a); return; }
+    buf_adds(b, "\"");
+    for (const char *p = a;; p++) {
+        size_t bs = 0;
+        while (*p == '\\') { bs++; p++; }
+        if (!*p) { for (size_t i = 0; i < bs * 2; i++) buf_adds(b, "\\"); break; }
+        if (*p == '"') { for (size_t i = 0; i < bs * 2 + 1; i++) buf_adds(b, "\\"); }
+        else for (size_t i = 0; i < bs; i++) buf_adds(b, "\\");
+        buf_add(b, p, 1);
+    }
+    buf_adds(b, "\"");
+}
+#endif
+
+/* Locate the Codex CLI: --codex, $CODEX_EXE, PATH, then the desktop app's bundled copy. */
+static char *find_codex(const char *opt) {
+    if (opt) return xstrdup(opt);
+    const char *e = getenv("CODEX_EXE");
+    if (e && *e) return xstrdup(e);
+#ifdef _WIN32
+    wchar_t found[MAX_PATH];
+    if (SearchPathW(NULL, L"codex.exe", NULL, MAX_PATH, found, NULL)) return from_w(found);
+    const char *la = getenv("LOCALAPPDATA");
+    if (la) {
+        char dir[1024]; snprintf(dir, sizeof dir, "%s\\OpenAI\\Codex\\bin", la);
+        DIR *d = opendir(dir); struct dirent *de; char *best = NULL; time_t bt = 0;
+        while (d && (de = readdir(d))) {
+            if (de->d_name[0] == '.') continue;
+            char p[1400]; struct stat st;
+            snprintf(p, sizeof p, "%s\\%s\\codex.exe", dir, de->d_name);
+            if (!stat(p, &st) && (!best || st.st_mtime > bt)) { free(best); best = xstrdup(p); bt = st.st_mtime; }
+        }
+        if (d) closedir(d);
+        if (best) return best;
+    }
+    return NULL;
+#else
+    const char *path = getenv("PATH");
+    if (path) {
+        char *cp = xstrdup(path), *save = NULL;
+        for (char *t = strtok_r(cp, ":", &save); t; t = strtok_r(NULL, ":", &save)) {
+            char p[4096]; snprintf(p, sizeof p, "%s/codex", t);
+            if (!access(p, X_OK)) { free(cp); return xstrdup(p); }
+        }
+        free(cp);
+    }
+    return NULL;
+#endif
+}
+
+static void handoff_args(const Handoff *h, const Chat *c, Strs *a, const char *exe) {
+    strs_add(a, (char *)exe);
+    strs_add(a, "exec"); strs_add(a, "resume"); strs_add(a, "--skip-git-repo-check");
+    strs_add(a, "-c"); strs_add(a, h->read_only ? "sandbox_mode=\"read-only\"" : "sandbox_mode=\"workspace-write\"");
+    if (h->model) { strs_add(a, "-m"); strs_add(a, (char *)h->model); }
+    strs_add(a, (char *)c->id); strs_add(a, "-");
+}
+
+#ifdef _WIN32
+typedef struct { HANDLE h; Buf *b; int echo; } Drain;
+static DWORD WINAPI drain_thread(LPVOID v) {
+    Drain *d = v; char tmp[8192]; DWORD n;
+    while (ReadFile(d->h, tmp, sizeof tmp, &n, NULL) && n) {
+        buf_add(d->b, tmp, n);
+        if (d->echo) { fwrite(tmp, 1, n, stderr); fflush(stderr); }
+    }
+    return 0;
+}
+/* Run codex with prompt on stdin; capture stdout (final message) and stderr (progress). */
+static int spawn_codex(Strs *args, const char *folder, const char *prompt, Buf *outb, Buf *errb, int verbose) {
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE inR, inW, outR, outW, errR, errW;
+    if (!CreatePipe(&inR, &inW, &sa, 0) || !CreatePipe(&outR, &outW, &sa, 0) || !CreatePipe(&errR, &errW, &sa, 0)) return -1;
+    SetHandleInformation(inW, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(outR, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(errR, HANDLE_FLAG_INHERIT, 0);
+    Buf cl = {0};
+    for (size_t i = 0; i < args->n; i++) { if (i) buf_adds(&cl, " "); quote_arg(&cl, args->v[i]); }
+    wchar_t *wcl = to_w(cl.p), *wdir = to_w(folder);
+    STARTUPINFOW si; memset(&si, 0, sizeof si); si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES; si.hStdInput = inR; si.hStdOutput = outW; si.hStdError = errW;
+    PROCESS_INFORMATION pi;
+    BOOL ok = CreateProcessW(NULL, wcl, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, wdir, &si, &pi);
+    CloseHandle(inR); CloseHandle(outW); CloseHandle(errW);
+    free(wcl); free(wdir); free(cl.p);
+    if (!ok) { CloseHandle(inW); CloseHandle(outR); CloseHandle(errR); return -1; }
+    Drain dout = { outR, outb, 0 }, derr = { errR, errb, verbose };
+    HANDLE t1 = CreateThread(NULL, 0, drain_thread, &dout, 0, NULL), t2 = CreateThread(NULL, 0, drain_thread, &derr, 0, NULL);
+    DWORD w; size_t len = strlen(prompt), off = 0;
+    while (off < len && WriteFile(inW, prompt + off, (DWORD)(len - off > 65536 ? 65536 : len - off), &w, NULL)) off += w;
+    CloseHandle(inW);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    WaitForSingleObject(t1, INFINITE); WaitForSingleObject(t2, INFINITE);
+    DWORD code = 1; GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(t1); CloseHandle(t2); CloseHandle(outR); CloseHandle(errR);
+    return (int)code;
+}
+/* Re-launch this same command without --detach as a background process that outlives the caller. */
+static int detach_self(int argc, char **argv, const char *task_from_stdin) {
+    wchar_t self[MAX_PATH]; GetModuleFileNameW(NULL, self, MAX_PATH);
+    char *selfu = from_w(self);
+    Buf cl = {0}; quote_arg(&cl, selfu);
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--detach")) continue;
+        buf_adds(&cl, " ");
+        quote_arg(&cl, task_from_stdin && !strcmp(argv[i], "-") ? task_from_stdin : argv[i]);
+    }
+    wchar_t *wcl = to_w(cl.p);
+    STARTUPINFOW si; memset(&si, 0, sizeof si); si.cb = sizeof si;
+    PROCESS_INFORMATION pi;
+    BOOL ok = CreateProcessW(self, wcl, NULL, NULL, FALSE, DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB, NULL, NULL, &si, &pi);
+    if (!ok) ok = CreateProcessW(self, wcl, NULL, NULL, FALSE, DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    free(wcl); free(cl.p); free(selfu);
+    if (!ok) { fprintf(stderr, "could not start detached handoff (error %lu)\n", GetLastError()); return 1; }
+    printf("handoff started in background (pid %lu); the report goes to --callback when Codex finishes\n", pi.dwProcessId);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+    return 0;
+}
+#else
+static int spawn_codex(Strs *args, const char *folder, const char *prompt, Buf *outb, Buf *errb, int verbose) {
+    int in[2], o[2], e[2];
+    if (pipe(in) || pipe(o) || pipe(e)) return -1;
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (!pid) {
+        dup2(in[0], 0); dup2(o[1], 1); dup2(e[1], 2);
+        close(in[0]); close(in[1]); close(o[0]); close(o[1]); close(e[0]); close(e[1]);
+        if (chdir(folder)) { perror("chdir"); _exit(127); }
+        char **av = xmalloc((args->n + 1) * sizeof(char *));
+        for (size_t i = 0; i < args->n; i++) av[i] = args->v[i];
+        av[args->n] = NULL;
+        execv(av[0], av); perror("exec"); _exit(127);
+    }
+    close(in[0]); close(o[1]); close(e[1]);
+    signal(SIGPIPE, SIG_IGN);
+    size_t len = strlen(prompt), off = 0;
+    while (off < len) { ssize_t w = write(in[1], prompt + off, len - off); if (w <= 0) break; off += (size_t)w; }
+    close(in[1]);
+    struct pollfd pf[2] = { { o[0], POLLIN, 0 }, { e[0], POLLIN, 0 } };
+    int open_n = 2; char tmp[8192];
+    while (open_n) {
+        if (poll(pf, 2, -1) < 0) break;
+        for (int k = 0; k < 2; k++) if (pf[k].fd >= 0 && pf[k].revents) {
+            ssize_t n = read(pf[k].fd, tmp, sizeof tmp);
+            if (n <= 0) { close(pf[k].fd); pf[k].fd = -1; open_n--; continue; }
+            buf_add(k ? errb : outb, tmp, (size_t)n);
+            if (k && verbose) fwrite(tmp, 1, (size_t)n, stderr);
+        }
+    }
+    int st = 0; waitpid(pid, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+}
+static int detach_self(int argc, char **argv, const char *task_from_stdin) {
+    (void)argc; (void)argv; (void)task_from_stdin;
+    pid_t pid = fork();
+    if (pid < 0) return 1;
+    if (pid) { printf("handoff started in background (pid %d); the report goes to --callback when Codex finishes\n", (int)pid); exit(0); }
+    setsid();
+    if (!freopen("/dev/null", "w", stdout) || !freopen("/dev/null", "w", stderr)) _exit(1);
+    return -1; /* child: continue */
+}
+#endif
+
+/* Scan a chat's session files: is a turn running, and which turn did our tagged message land in?
+   A message queued while a turn runs may be steered into that turn, so we follow the turn_id of
+   our own UserMessage (found by its handoff tag), not "the next queued turn". */
+typedef struct {
+    const char *tag;                 /* unique text in our message, or NULL */
+    char turn[64]; int state;        /* our turn: 0 not seen, 1 running, 2 done, 3 aborted */
+    char *report;
+    char open_turn[64]; int busy;    /* last task_started without its task_complete */
+} Watch;
+static int watch_line(const char *l, size_t n, void *v) {
+    Watch *w = v;
+    size_t hn = n < 400 ? n : 400;
+    if (!memfind(l, hn, "\"event_msg\"")) return 0;
+    int st = memfind(l, hn, "\"task_started\"") != NULL, cp = memfind(l, hn, "\"task_complete\"") != NULL;
+    int ab = memfind(l, hn, "\"turn_aborted\"") != NULL || memfind(l, hn, "\"task_aborted\"") != NULL;
+    int mine = w->tag && w->state == 0 && memfind(l, n, "\"UserMessage\"") && memfind(l, n, w->tag);
+    if (!st && !cp && !ab && !mine) return 0;
+    J *j = jparse(l, n);
+    if (!j) return 0;
+    J *p = jget(j, "payload");
+    const char *tid = jgets(p, "turn_id");
+    if (tid) {
+        if (mine) { snprintf(w->turn, sizeof w->turn, "%s", tid); w->state = 1; }
+        else if (st) { snprintf(w->open_turn, sizeof w->open_turn, "%s", tid); w->busy = 1; }
+        else if (cp || ab) {
+            if (!strcmp(tid, w->open_turn)) w->busy = 0;
+            if (w->state == 1 && !strcmp(tid, w->turn)) {
+                const char *m = jgets(p, "last_agent_message");
+                w->state = cp ? 2 : 3;
+                w->report = xstrdup(m && *m ? m : cp ? "(Codex finished the turn without a final message)" : "(the turn was aborted)");
+            }
+        }
+    }
+    jfree(j);
+    return w->state >= 2;
+}
+static void scan_chat(Chat *c, Watch *w) {
+    const char *tag = w->tag;
+    free(w->report); memset(w, 0, sizeof *w); w->tag = tag;
+    for (size_t s = 0; s < c->nseg && w->state < 2; s++) read_lines(c->segs[s].path, watch_line, w);
+}
+static void sleep_ms(int ms) {
+#ifdef _WIN32
+    Sleep((DWORD)ms);
+#else
+    usleep((useconds_t)ms * 1000);
+#endif
+}
+
+static int do_handoff(Handoff *h, Chat *c, const char *home, int argc, char **argv) {
+    int from_stdin = !strcmp(h->task, "-");
+    if (from_stdin) h->task = read_all_stdin();
+    if (!*h->task) { fprintf(stderr, "handoff task is empty\n"); return 2; }
+    if (h->detach && !h->callback) { fprintf(stderr, "--detach needs --callback (otherwise the report is lost)\n"); return 2; }
+    int via_app = !h->via || !strcmp(h->via, "app");
+#ifdef _WIN32
+    const char *wake = h->wake ? h->wake : "link";
+#else
+    const char *wake = h->wake ? h->wake : "resume";
+#endif
+    if (strcmp(wake, "link") && strcmp(wake, "resume") && strcmp(wake, "none")) { fprintf(stderr, "--wake must be link, resume or none\n"); return 2; }
+    if (!via_app && strcmp(h->via, "exec")) { fprintf(stderr, "--via must be app or exec\n"); return 2; }
+    if (via_app && (h->read_only || h->model)) fprintf(stderr, "note: --read-only/--model apply only to --via exec; a queued message uses the chat's own settings\n");
+    const char *folder = chat_cwd(c);
+    char *exe = find_codex(h->codex);
+    char tag[40];
+    if (h->dry_run) snprintf(tag, sizeof tag, "[hid-dryrun]");
+    else {
+#ifdef _WIN32
+        unsigned pid = (unsigned)GetCurrentProcessId();
+#else
+        unsigned pid = (unsigned)getpid();
+#endif
+        snprintf(tag, sizeof tag, "[hid-%08lx%04x]", (unsigned long)time(NULL), pid & 0xffff);
+    }
+    char *prompt = handoff_prompt(h, tag);
+    const char *if_busy = h->if_busy ? h->if_busy : "wait";
+    if (strcmp(if_busy, "wait") && strcmp(if_busy, "queue") && strcmp(if_busy, "fail")) { fprintf(stderr, "--if-busy must be wait, queue or fail\n"); return 2; }
+    Strs args = {0};
+    if (via_app) {
+        strs_add(&args, exe ? exe : "codex");
+        strs_add(&args, "queue"); strs_add(&args, "--thread"); strs_add(&args, c->id);
+        strs_add(&args, "--message"); strs_add(&args, prompt);
+        if (!strcmp(wake, "resume")) strs_add(&args, "--resume"); /* resume on the local app-server daemon */
+    } else handoff_args(h, c, &args, exe ? exe : "codex");
+    if (h->dry_run) {
+        printf("chat:     %s\ntitle:    %s\nfolder:   %s\nvia:      %s\ncodex:    %s\nargs:    ", c->id, c->title, folder,
+               via_app ? "app (codex queue + wake link)" : "exec (codex exec resume)", exe ? exe : "(not found)");
+        for (size_t i = 1; i < args.n; i++) printf(" %s", args.v[i] == prompt ? "<prompt>" : args.v[i]);
+        if (via_app) printf("\nwake:     %s\nif busy:  %s", wake, if_busy);
+        printf("\nwait:     %s\ncallback: %s\ndetach:   %s\n--- prompt ---\n%s\n", h->no_wait ? "no" : "yes",
+               h->callback ? h->callback : "(none)", h->detach ? "yes" : "no", prompt);
+        return 0;
+    }
+    if (!exe) { fprintf(stderr, "Codex CLI not found. Install Codex, or pass --codex PATH / set CODEX_EXE.\n"); return 1; }
+    struct stat st;
+    if (!*folder || stat(folder, &st) || !S_ISDIR(st.st_mode)) {
+        fprintf(stderr, "chat %s has no usable working folder (%s)\n", c->id, *folder ? folder : "none recorded"); return 1;
+    }
+    if (h->detach) {
+        int r = detach_self(argc, argv, from_stdin ? h->task : NULL);
+        if (r >= 0) return r;
+    }
+    if (via_app) {
+        Watch w; memset(&w, 0, sizeof w); w.tag = tag;
+        double waited = 0, limit = (h->timeout_min > 0 ? h->timeout_min : 120) * 60.0;
+        Chats cs2 = {0}; Chat *c2 = c; int polls = 0;
+        /* A message queued during a running turn is steered into it and derails that work: wait for idle. */
+        scan_chat(c2, &w);
+        if (w.busy && strcmp(if_busy, "queue")) {
+            if (!strcmp(if_busy, "fail")) { fprintf(stderr, "\"%s\" has a turn running; not sending (--if-busy fail)\n", c->title); return 1; }
+            fprintf(stderr, "\"%s\" has a turn running; waiting for it to finish before queueing ...\n", c->title);
+            while (w.busy && waited < limit) {
+                sleep_ms(3000); waited += 3;
+                if (++polls % 20 == 0) { free_chats(&cs2); load_chats(home, &cs2); c2 = find_chat(&cs2, c->id); if (!c2) c2 = c; }
+                scan_chat(c2, &w);
+            }
+            if (w.busy) {
+                const char *m = "Timed out waiting for the chat's running turn to finish; nothing was sent.";
+                puts(m); run_callback(h, c, folder, 1, m); return 1;
+            }
+            sleep_ms(2000); /* let the user's follow-up, if any, land first */
+        }
+        Buf ob = {0}, eb = {0};
+        int code = spawn_codex(&args, folder, "", &ob, &eb, h->verbose);
+        if (code != 0) {
+            fprintf(stderr, "codex queue failed (exit %d)\n", code);
+            if (ob.p) fwrite(ob.p, 1, ob.n, stderr);
+            if (eb.p) fwrite(eb.p, 1, eb.n, stderr);
+            return 1;
+        }
+#ifdef _WIN32
+        if (!strcmp(wake, "link")) { char link[128]; snprintf(link, sizeof link, "codex://threads/wake/%s", c->id);
+          wchar_t *wl = to_w(link);
+          if ((INT_PTR)ShellExecuteW(NULL, L"open", wl, NULL, NULL, SW_SHOWNOACTIVATE) <= 32)
+              fprintf(stderr, "warning: could not open %s; the message stays queued until the chat is opened in the Codex app\n", link);
+          free(wl); }
+#else
+        if (!strcmp(wake, "link")) fprintf(stderr, "note: --wake link works only on Windows; use resume, or open the chat in the Codex app\n");
+#endif
+        fprintf(stderr, "queued for \"%s\"; the Codex app runs it in that chat\n", c->title);
+        if (h->no_wait) { puts("queued"); return 0; }
+        int announced = 0;
+        for (;;) {
+            if (++polls % 20 == 0) { /* about once a minute, pick up new segment files */
+                free_chats(&cs2); load_chats(home, &cs2);
+                c2 = find_chat(&cs2, c->id); if (!c2) c2 = c;
+            }
+            scan_chat(c2, &w);
+            if (w.state == 1 && !announced) { fprintf(stderr, "Codex picked up the message (turn %s) ...\n", w.turn); announced = 1; }
+            if (w.state >= 2 || waited >= limit) break;
+            sleep_ms(3000); waited += 3;
+        }
+        int ok = w.state == 2;
+        Buf report = {0};
+        if (w.state >= 2) buf_adds(&report, w.report);
+        else {
+            char m[256];
+            snprintf(m, sizeof m, "Timed out after %.0f min: %s. It may still run in the Codex app; check with `codex-chats read %s`.",
+                     limit / 60, w.state ? "the turn started but has not finished" : "the queued message was not picked up", c->id);
+            buf_adds(&report, m);
+        }
+        fwrite(report.p, 1, report.n, stdout);
+        if (report.n && report.p[report.n - 1] != '\n') putchar('\n');
+        fflush(stdout);
+        run_callback(h, c, folder, ok ? 0 : 1, report.p);
+        return ok ? 0 : 1;
+    }
+    fprintf(stderr, "handing off to \"%s\" in %s ...\n", c->title, folder);
+    Buf ob = {0}, eb = {0};
+    int code = spawn_codex(&args, folder, prompt, &ob, &eb, h->verbose);
+    if (code < 0) { fprintf(stderr, "could not start %s\n", exe); return 1; }
+    if (!ob.p) buf_add(&ob, "", 0);
+    if (!eb.p) buf_add(&eb, "", 0);
+    Buf report = {0};
+    if (code == 0 && ob.n) buf_add(&report, ob.p, ob.n);
+    else {
+        char hdr[64]; snprintf(hdr, sizeof hdr, "Codex exited with %d.\n", code);
+        buf_adds(&report, hdr);
+        if (ob.n) { buf_adds(&report, ob.p); buf_adds(&report, "\n"); }
+        size_t keep = eb.n > 4000 ? 4000 : eb.n, s = eb.n - keep;
+        while (s < eb.n && ((unsigned char)eb.p[s] & 0xC0) == 0x80) s++;
+        if (keep) { buf_adds(&report, "--- end of Codex log ---\n"); buf_add(&report, eb.p + s, eb.n - s); }
+        if (memfind(eb.p, eb.n, "already has an active writer"))
+            buf_adds(&report, "\nHint: the Codex app has this chat loaded and owns it. Close the chat in the Codex app "
+                              "(or quit the app), then send the handoff again.\n");
+    }
+    if (!report.p) buf_add(&report, "", 0);
+    fwrite(report.p, 1, report.n, stdout);
+    if (report.n && report.p[report.n - 1] != '\n') putchar('\n');
+    fflush(stdout);
+    run_callback(h, c, folder, code, report.p);
+    return code ? 1 : 0;
+}
+
 /* ---------- output ---------- */
 
 static void out(const char *s, size_t n) { fwrite(s, 1, n, stdout); }
@@ -530,11 +997,27 @@ static void usage(void) {
 "  stats <chatId>                          folder, turns, messages and characters by role\n"
 "  grep  <text> [--id chatId] [--project TEXT] [--users] [--commentary] [--all] [--limit N]\n"
 "                                          case-insensitive search in messages; prints chat/turn/snippet\n"
+"  handoff <chatId> <task|-> [--via app|exec] [--no-wait] [--timeout MIN] [--callback CMD] [--detach]\n"
+"          [--from NAME] [--read-only] [--model M] [--codex PATH] [--verbose] [--dry-run]\n"
+"                                          send a task to that existing chat, wait, print Codex's final\n"
+"                                          report. '-' reads the task from stdin.\n"
+"                                          --via app (default): `codex queue` + codex://threads/wake link; the\n"
+"                                          Codex app runs it in the chat, even while the chat is open there.\n"
+"                                          If a turn is running, waits for it first (--if-busy wait|queue|fail;\n"
+"                                          a message queued mid-turn is steered into that turn). Follows the\n"
+"                                          turn its tagged message lands in (--timeout, default 120 min).\n"
+"                                          --wake link|resume|none: how the app is told (default: link on\n"
+"                                          Windows, `codex queue --resume` elsewhere; none = when next opened).\n"
+"                                          --via exec: `codex exec resume` in the chat's folder (fails while\n"
+"                                          the app has the chat loaded); --read-only and --model apply here.\n"
+"                                          --callback CMD: shell command run afterwards with the report on\n"
+"                                          stdin and CODEX_HANDOFF_CHAT/_TITLE/_FOLDER/_EXIT set.\n"
+"                                          --detach: return at once, run in background (needs --callback).\n"
 "\n"
 "  --version\n"
 "\n"
 "Default home: %CODEX_HOME% or %USERPROFILE%\\.codex (Linux/macOS: $CODEX_HOME or ~/.codex)\n"
-"Reads only; never writes files.\n", stderr);
+"Reading never writes files. handoff runs Codex, which adds the new turn to the chat's own session file.\n", stderr);
 }
 
 static int parse_range(const char *s, int *a, int *b) {
@@ -551,7 +1034,13 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
     _setmode(_fileno(stdout), _O_BINARY);
     SetConsoleOutputCP(CP_UTF8);
+    { /* use the real (UTF-16) command line so non-ASCII task text survives */
+        int wn = 0; wchar_t **wv = CommandLineToArgvW(GetCommandLineW(), &wn);
+        if (wv && wn == argc) { argv = xmalloc(((size_t)wn + 1) * sizeof(char *)); for (int i = 0; i < wn; i++) argv[i] = from_w(wv[i]); argv[wn] = NULL; }
+    }
 #endif
+    Handoff ho; memset(&ho, 0, sizeof ho);
+    const char *arg2 = NULL;
     const char *home = NULL, *cmd = NULL, *arg = NULL, *search = NULL, *idopt = NULL, *project = NULL;
     int all = 0, users = 0, commentary = 0, ta = 0, tb = 0, has_turns = 0, limit = 50;
     long long offset = 0, maxc = 60000;
@@ -570,10 +1059,24 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--offset") && i + 1 < argc) offset = atoll(argv[++i]);
         else if (!strcmp(a, "--max") && i + 1 < argc) maxc = atoll(argv[++i]);
         else if (!strcmp(a, "--limit") && i + 1 < argc) limit = atoi(argv[++i]);
+        else if (!strcmp(a, "--callback") && i + 1 < argc) ho.callback = argv[++i];
+        else if (!strcmp(a, "--from") && i + 1 < argc) ho.from = argv[++i];
+        else if (!strcmp(a, "--codex") && i + 1 < argc) ho.codex = argv[++i];
+        else if (!strcmp(a, "--model") && i + 1 < argc) ho.model = argv[++i];
+        else if (!strcmp(a, "--read-only")) ho.read_only = 1;
+        else if (!strcmp(a, "--verbose")) ho.verbose = 1;
+        else if (!strcmp(a, "--dry-run")) ho.dry_run = 1;
+        else if (!strcmp(a, "--detach")) ho.detach = 1;
+        else if (!strcmp(a, "--no-wait")) ho.no_wait = 1;
+        else if (!strcmp(a, "--wake") && i + 1 < argc) ho.wake = argv[++i];
+        else if (!strcmp(a, "--if-busy") && i + 1 < argc) ho.if_busy = argv[++i];
+        else if (!strcmp(a, "--via") && i + 1 < argc) ho.via = argv[++i];
+        else if (!strcmp(a, "--timeout") && i + 1 < argc) ho.timeout_min = atoi(argv[++i]);
         else if (!strcmp(a, "-h") || !strcmp(a, "--help")) { usage(); return 0; }
         else if (a[0] == '-' && a[1] == '-') { fprintf(stderr, "unknown option %s\n", a); usage(); return 2; }
         else if (!cmd) cmd = a;
         else if (!arg) arg = a;
+        else if (!arg2) arg2 = a;
         else { usage(); return 2; }
     }
     if (!cmd) { usage(); return 2; }
@@ -657,6 +1160,12 @@ int main(int argc, char **argv) {
             printf("%7s  %s\n", sz, c->segs[s].path);
         }
         return 0;
+    }
+
+    if (!strcmp(cmd, "handoff")) {
+        if (!arg2) { usage(); return 2; }
+        ho.task = arg2;
+        return do_handoff(&ho, c, home, argc, argv);
     }
 
     Msgs m = {0};
