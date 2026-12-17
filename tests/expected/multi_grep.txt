@@ -1,0 +1,5 @@
+55555555-5555-4555-8555-555555555555  T1  User       2026-01-05 09:00Z  [Dotfiles]
+  Set up the shell
+55555555-5555-4555-8555-555555555555  T1  Assistant  2026-01-05 09:00Z  [Dotfiles]
+  Shell configured.
+--- stderr ---

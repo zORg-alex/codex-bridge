@@ -5,22 +5,29 @@ Read your local **Codex** (ChatGPT desktop / Codex CLI) chat history from the co
 - Single static `codex-chats.exe` (~200 KB). No Python, .NET or other runtime.
 - Reads plain `.jsonl` and zstd-compressed `.jsonl.zst` session files.
 - Joins every segment of a long chat in order and skips duplicate copies (e.g. from migrations).
+- Can merge several Codex folders in one run, e.g. Linux `~/.codex` plus a Windows drive mounted on a dual-boot PC.
 - Prints only the conversation: user messages, assistant replies, optionally the agent's progress notes. Tool calls and command output are dropped.
 - **Read-only. Never writes, caches or exports files.**
 - Fast: a 77 MB chat (233 turns) reads in ~0.06 s with ~13 MB RAM; searching all chats takes well under a second.
 
 ## Install
 
+Windows (prebuilt exe):
 ```powershell
-gh repo clone codex-chats $HOME\codex-chats        # your private copy
+gh repo clone codex-chats-cli-reader $HOME\codex-chats        # your private copy
 & $HOME\codex-chats\bin\codex-chats.exe --version
 ```
-Optionally add `$HOME\codex-chats\bin` to `PATH`, or set `CODEX_CHATS` to the full exe path. Tagged versions (`v*`) also publish the exe as a GitHub release asset.
+Linux / macOS (build, needs only `cc`):
+```sh
+gh repo clone codex-chats-cli-reader ~/codex-chats && cd ~/codex-chats && sh ./build.sh
+~/codex-chats/bin/codex-chats --version
+```
+Optionally add the `bin` folder to `PATH`, or set `CODEX_CHATS` to the full path of the binary. Tagged versions (`v*`) also publish the exe as a GitHub release asset.
 
 ## Usage
 
 ```
-codex-chats [--home DIR] <command> [options]
+codex-chats [--home DIR]... <command> [options]
 
 list  [--search TEXT] [--project TEXT] [--all]   chats, newest first
 stats <chatId>                                     folder, turns, message/char counts, date range
@@ -33,7 +40,7 @@ handoff <chatId> <task|-> [--via app|exec] [--wake link|resume|none] [--if-busy 
 
 | Option | Meaning |
 |---|---|
-| `--home DIR` | Codex data folder. Default `%CODEX_HOME%`, else `%USERPROFILE%\.codex` (`$CODEX_HOME` / `~/.codex` elsewhere). |
+| `--home DIR` | Codex data folder. Repeat it to merge several folders (see below). Default: the folders in `CODEX_CHATS_HOMES`, else `%CODEX_HOME%`, else `%USERPROFILE%\.codex` (`$CODEX_HOME` / `~/.codex` elsewhere). |
 | `--search TEXT` | Case-insensitive match on the chat title. |
 | `--project TEXT` | Case-insensitive match on the chat's recorded working folder (e.g. `--project "shop app"`). Migrated chats may carry an older path, so prefer a distinctive word. |
 | `--all` | Include automatic "Guardian review" chats (hidden by default). |
@@ -52,6 +59,20 @@ codex-chats stats 01a1e928-7f45-7981-8604-5f96b2f8fd1b
 codex-chats read  01a1e928-7f45-7981-8604-5f96b2f8fd1b --users
 codex-chats read  01a1e928-7f45-7981-8604-5f96b2f8fd1b --turns 4-8
 ```
+
+### Several Codex folders
+
+Chats may live in more than one Codex folder, for example on a dual-boot PC where Linux can see the Windows drive. Pass `--home` once per folder, or put the list in `CODEX_CHATS_HOMES` (separated by `;`, or also `:` outside Windows):
+
+```sh
+codex-chats --home ~/.codex --home /media/me/Windows/Users/me/.codex list --project "shop app"
+export CODEX_CHATS_HOMES="$HOME/.codex;/media/me/Windows/Users/me/.codex"
+```
+
+- A chat continued on the other system is shown once, with the segments from every folder joined in time order.
+- If the same session file exists in several folders, the copy from the earliest `--home` is used.
+- Titles come from each folder's `session_index.jsonl`; a newer `updated_at` wins.
+- `list` prints `# home N: <folder>` lines and a `home` column (`1`, `2`, `1+2`); `stats` adds a `homes:` line; `files` shows full paths. A folder without session files gives a warning instead of an error.
 
 Output of `read` is Markdown: `## T<turn> <Role> · <UTC time>` headings followed by the message text.
 
@@ -110,7 +131,7 @@ With MSVC (Visual Studio / Build Tools 2022): run `build.cmd` (finds `vcvars64.b
 bash tests/run.sh bin/codex-chats.exe     # Git Bash on Windows, or any POSIX shell
 UPDATE=1 bash tests/run.sh bin/codex-chats   # regenerate expected output after an intended change
 ```
-Fixtures are synthetic (no real chat content). GitHub Actions builds on Linux, runs the tests on Linux and on a Windows runner (both the fresh build and the committed `bin/codex-chats.exe`), and attaches the exe to a release for `v*` tags.
+Fixtures are synthetic (no real chat content); `tests/fixtures/codex2` is a second Codex folder for the multi-folder tests. GitHub Actions builds on Linux, runs the tests on Linux and on a Windows runner (both the fresh build and the committed `bin/codex-chats.exe`), and attaches the exe to a release for `v*` tags.
 
 ## Claude skill
 

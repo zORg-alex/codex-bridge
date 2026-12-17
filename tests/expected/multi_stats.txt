@@ -1,0 +1,12 @@
+chat:     11111111-1111-4111-8111-111111111111
+title:    Secret sale
+folder:   /home/me/shop-app
+segments: 3 (202183 bytes on disk)
+turns:    4
+homes:    1+2
+User            4 messages       156 chars
+Assistant       3 messages       128 chars
+Commentary      1 messages        29 chars
+first:    2026-01-02 10:00Z
+last:     2026-01-05 08:00Z
+--- stderr ---

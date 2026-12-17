@@ -17,12 +17,13 @@ The user dislikes stray files (screenshots, one-off scripts, exports, backups) p
 
 ## Get the tool
 `codex-chats` lives in the user's PRIVATE GitHub repo `zORg-alex/codex-chats-cli-reader` (static Windows exe in `bin/` and in the Releases, sources, docs, tests, this skill in `skill/SKILL.md`). Find it in this order:
-1. `$CODEX_CHATS` env var (full path to the exe).
+1. `$CODEX_CHATS` env var (full path to the binary).
 2. `codex-chats` on `PATH`.
-3. `~/codex-chats/bin/codex-chats.exe` (Windows: `$HOME\codex-chats\bin\codex-chats.exe`).
-4. A local clone: on the user's main PC it is `C:\Shared\Documents\Projects\codex-chats-cli-reader` (exe in `bin\`).
-5. Not found: do NOT try to clone it yourself. The repo is private and you usually have no credentials (plain `git clone` answers "Repository not found", and `gh` may not be installed). Stop and ask the user to either download the latest release exe from https://github.com/zORg-alex/codex-chats-cli-reader/releases into `~/codex-chats/bin/` (create that folder for them first and give its full path), or clone the repo and tell you where. On non-Windows machines build it from a clone: `./build.sh`.
-If the exe is old (`codex-chats --version` below 1.1.0), suggest a newer release or `git pull` in the clone.
+3. `~/codex-chats/bin/codex-chats[.exe]` (Windows: `$HOME\codex-chats\bin\codex-chats.exe`), or `~/Development/codex-chats-cli-reader/bin/codex-chats`.
+4. A local clone: on the user's main Windows PC it is `C:\Shared\Documents\Projects\codex-chats-cli-reader` (exe in `bin\`).
+5. Not found: do NOT try to clone it yourself. The repo is private and you usually have no credentials (plain `git clone` answers "Repository not found", and `gh` may not be installed). Stop and ask the user to either download the latest release exe from https://github.com/zORg-alex/codex-chats-cli-reader/releases into `~/codex-chats/bin/` (create that folder for them first and give its full path), or clone the repo and tell you where.
+On Linux/macOS only the Windows exe is committed, so build it in the clone: `sh ./build.sh` (needs `cc`); also rebuild when the clone has a source update but `bin/codex-chats` is older. On Windows with MSVC: `build.cmd`.
+If the binary is old (`codex-chats --version` below 1.3.0, which added `handoff`; 1.2.0 added multiple `--home` folders), suggest a newer release or `git pull` in the clone (and rebuild on Linux/macOS).
 
 Run `codex-chats --help` once if unsure of options. Reference:
 ```
@@ -35,7 +36,10 @@ codex-chats files <chatId>
 ```
 codex-chats handoff <chatId> <task|-> [--via app|exec] [--if-busy wait|queue|fail] [--no-wait] [--timeout MIN] [--callback CMD] [--detach] [--from NAME] [--dry-run]
 ```
-`--home DIR` overrides the Codex folder (default `%CODEX_HOME%` or `~/.codex`). `read` prints at most 60000 bytes per call; when cut, stderr gives the next `--offset`. Turn numbers (`T12`) count user messages; cite them.
+`--home DIR` overrides the Codex folder (default `%CODEX_HOME%` or `~/.codex`); repeat it to merge several folders, or set `CODEX_CHATS_HOMES` to a `;`-separated list. With several folders, `list` shows a `home` column (`1+2` = segments in both) and the first `--home` wins duplicate session files. `read` prints at most 60000 bytes per call; when cut, stderr gives the next `--offset`. Turn numbers (`T12`) count user messages; cite them.
+
+## Several machines or a dual-boot PC
+Chats for one project may be split between Codex folders (e.g. Windows `C:\Users\<user>\.codex` and Linux `~/.codex`; on a dual-boot PC Linux can usually read the Windows drive under `/media/<user>/...`). Before concluding a chat doesn't exist, check whether another Codex folder is reachable and pass each one: `--home ~/.codex --home <other>/.codex`. Codex on one system can't see the other's chats, so a feature may continue in a new chat there.
 
 ## Steps
 1. **Scope to the project.** Use the current repo/folder name (or a distinctive word from it) with `list --project <word>`. Chats migrated from another machine may record an older path; if the list looks incomplete, try other words or `list` without the filter and judge by titles.
@@ -63,7 +67,7 @@ Use when the user asks to send a task to Codex, or work needs the Codex chat tha
 4. Run the Linux build with `--home <staged .codex>` and follow Steps 2–8.
 
 ## Fallback when the repo isn't reachable (Python)
-Slower but needs no build. Requires Python 3.14+ (`compression.zstd`) or `pip install zstandard`. Write it to the system temp folder, run it, delete it afterwards. Find the chat id from `~/.codex/session_index.jsonl` (last row per id = title), then pass every file under `~/.codex/sessions` and `~/.codex/archived_sessions` whose name contains that id:
+Slower but needs no build. Requires Python 3.14+ (`compression.zstd`) or `pip install zstandard`. Write it to the system temp folder, run it, delete it afterwards. Find the chat id from `~/.codex/session_index.jsonl` (last row per id = title; check each Codex folder), then pass every file under `~/.codex/sessions` and `~/.codex/archived_sessions` whose name contains that id (from every Codex folder; the first copy given of a duplicate file name wins):
 ```python
 # python reader.py FILE... [--users] [--commentary] [--turns A-B]
 import sys, json, io, re, os
@@ -114,7 +118,7 @@ for r,ts,c in msgs:
 - ChatGPT chats inside Codex app projects (sidebar entries with `kind: "chatgpt"`, ids like `6ad130c6-20f8-83eb-...`) are NOT stored locally: no rollout file, no `session_index.jsonl` row, so `list`/`grep` cannot find them. Their titles appear only in the app's cached thread lists inside `thread_history_1.sqlite` (`"kind":"chatgpt"...,"title":"..."`), plus any excerpt another Codex session fetched with the app's thread-reading tool (limited turns and characters). If the user names a chat the tool can't find, check that file for the title (`grep -a`, read-only) to confirm it is a ChatGPT chat, say so, and ask the user to paste or share its content (or open it in Codex and have Codex summarise it). Don't keep hunting through other Codex files.
 
 ## Known projects
-- GMT Beauty App (Windows PC "zorgs-asusduopro"): project `C:\Development\GMT Beauty App`, repo `gmt-beauty-app\` with `AGENTS.md`, `TODO.md`, `FOLLOW_UPS.md`, `IMPLEMENTATION.md`, `DEPLOYMENT.md`, `PROFESSIONAL_CUSTOMERS.md`, `docs\*.md`. Use `--project "gmt"` (older chats recorded `GMTBeautyApp`). Big chats: Prof Registration (~176 MB segment), Creating GMT BEAUTY app (250 turns), Secret Sale (233 turns; related: Plan Shopify store testing).
+- GMT Beauty App (PC "zorgs-asusduopro", dual boot). Windows: project `C:\Development\GMT Beauty App`, Codex chats in `C:\Users\zorg-\.codex`. Linux Mint: same project at `/media/zorg/Slop10/Development/GMT Beauty App` (the Windows drive), Windows Codex chats at `/media/zorg/Slop10/Users/zorg-/.codex`; use `--home ~/.codex --home /media/zorg/Slop10/Users/zorg-/.codex`. Project layout: repo `gmt-beauty-app\` with `AGENTS.md`, `TODO.md`, `FOLLOW_UPS.md`, `IMPLEMENTATION.md`, `DEPLOYMENT.md`, `PROFESSIONAL_CUSTOMERS.md`, `docs\*.md`. Use `--project "gmt"` (older chats recorded `GMTBeautyApp`). Big chats: Prof Registration (~176 MB segment), Creating GMT BEAUTY app (250 turns), Secret Sale (233 turns; related: Plan Shopify store testing).
 
 ## Notes
 - Context budget: a big chat can be ~60k chars of user text and ~150k of assistant text. Page and select; don't dump everything.
