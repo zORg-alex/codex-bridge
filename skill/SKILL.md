@@ -1,6 +1,6 @@
 ---
-name: codex-chat-history
-description: Read past Codex/ChatGPT coding chats from ~/.codex in memory to recover decisions, mistakes and open items before continuing work on a feature in any project.
+name: codex-bridge
+description: Read past Codex/ChatGPT coding chats from ~/.codex in memory to recover decisions, mistakes and open items before continuing work on a feature in any project, and hand a task off to an existing Codex chat (codex-chats handoff) when the user asks to send work to Codex or work needs the Codex chat that built a feature.
 ---
 
 # Reading previous Codex chats for context

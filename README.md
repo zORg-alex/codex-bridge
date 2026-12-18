@@ -135,7 +135,7 @@ Fixtures are synthetic (no real chat content); `tests/fixtures/codex2` is a seco
 
 ## Claude skill
 
-`skill/SKILL.md` is the matching Claude skill ("codex-chat-history"): how an agent should find the right chat, read it efficiently and summarise decisions and mistakes. Add it to your Claude account so it syncs to Claude Code on every machine.
+`skill/SKILL.md` is the matching Claude skill ("codex-bridge", `/codex-bridge`): how an agent should find the right chat, read it efficiently, summarise decisions and mistakes, and hand a task off to a Codex chat. Add it to your Claude account so it syncs to Claude Code on every machine.
 
 ## Layout
 
