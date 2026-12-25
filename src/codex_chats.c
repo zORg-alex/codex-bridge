@@ -59,7 +59,7 @@ static int closedir(DIR *d) { FindClose(d->h); free(d); return 0; }
 #endif
 #include <time.h>
 
-#define CODEX_CHATS_VERSION "1.3.0"
+#define CODEX_CHATS_VERSION "1.3.1"
 #define MAX_HOMES 16
 
 /* ---------- small helpers ---------- */
@@ -837,9 +837,16 @@ static int watch_line(const char *l, size_t n, void *v) {
         else if (cp || ab) {
             if (!strcmp(tid, w->open_turn)) w->busy = 0;
             if (w->state == 1 && !strcmp(tid, w->turn)) {
-                const char *m = jgets(p, "last_agent_message");
-                w->state = cp ? 2 : 3;
-                w->report = xstrdup(m && *m ? m : cp ? "(Codex finished the turn without a final message)" : "(the turn was aborted)");
+                const char *m = jgets(p, "last_agent_message"), *em = jgets(jget(p, "error"), "message");
+                J *er = jget(p, "error");
+                int failed = er && er->t == J_OBJ; /* e.g. model_not_found, usage limit: the turn "completes" with an error */
+                w->state = cp && !failed ? 2 : 3;
+                if (failed) {
+                    Buf b = {0};
+                    buf_adds(&b, "Codex could not run the task: "); buf_adds(&b, em ? em : "unknown error");
+                    if (m && *m) { buf_adds(&b, "\n\nLast message before the error:\n"); buf_adds(&b, m); }
+                    w->report = b.p;
+                } else w->report = xstrdup(m && *m ? m : cp ? "(Codex finished the turn without a final message)" : "(the turn was aborted)");
             }
         }
     }
@@ -850,6 +857,12 @@ static void scan_chat(Chat *c, Watch *w) {
     const char *tag = w->tag;
     free(w->report); memset(w, 0, sizeof *w); w->tag = tag;
     for (size_t s = 0; s < c->nseg && w->state < 2; s++) read_lines(c->segs[s].path, watch_line, w);
+}
+/* Codex unpacks an old chat (.jsonl.zst -> .jsonl) when it reopens it, so a known path can vanish. */
+static int segs_missing(const Chat *c) {
+    struct stat st;
+    for (size_t s = 0; s < c->nseg; s++) if (stat(c->segs[s].path, &st)) return 1;
+    return 0;
 }
 static void sleep_ms(int ms) {
 #ifdef _WIN32
@@ -924,7 +937,7 @@ static int do_handoff(Handoff *h, Chat *c, const char *const *homes, int nh, int
             fprintf(stderr, "\"%s\" has a turn running; waiting for it to finish before queueing ...\n", c->title);
             while (w.busy && waited < limit) {
                 sleep_ms(3000); waited += 3;
-                if (++polls % 20 == 0) { free_chats(&cs2); load_chats(homes, nh, &cs2); c2 = find_chat(&cs2, c->id); if (!c2) c2 = c; }
+                if (++polls % 20 == 0 || segs_missing(c2)) { free_chats(&cs2); load_chats(homes, nh, &cs2); c2 = find_chat(&cs2, c->id); if (!c2) c2 = c; }
                 scan_chat(c2, &w);
             }
             if (w.busy) {
@@ -954,7 +967,7 @@ static int do_handoff(Handoff *h, Chat *c, const char *const *homes, int nh, int
         if (h->no_wait) { puts("queued"); return 0; }
         int announced = 0;
         for (;;) {
-            if (++polls % 20 == 0) { /* about once a minute, pick up new segment files */
+            if (++polls % 20 == 0 || segs_missing(c2)) { /* new segment files about once a minute, moved ones at once */
                 free_chats(&cs2); load_chats(homes, nh, &cs2);
                 c2 = find_chat(&cs2, c->id); if (!c2) c2 = c;
             }

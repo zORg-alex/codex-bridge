@@ -16,14 +16,14 @@ The user dislikes stray files (screenshots, one-off scripts, exports, backups) p
 - Before finishing, confirm you left no new files besides what the user asked for (say so in one line if you created and removed temp files).
 
 ## Get the tool
-`codex-chats` lives in the user's PRIVATE GitHub repo `zORg-alex/codex-chats-cli-reader` (static Windows exe in `bin/` and in the Releases, sources, docs, tests, this skill in `skill/SKILL.md`). Find it in this order:
+`codex-chats` lives in the user's public GitHub repo `zORg-alex/codex-bridge` (formerly codex-chats-cli-reader) (static Windows exe in `bin/` and in the Releases, sources, docs, tests, this skill in `skill/SKILL.md`). Several copies can exist and an old one may come first. Check `--version` on each one you find and use the newest; `handoff` needs 1.3.0+, and 1.3.1+ reports failed Codex turns correctly. If a copy has no `handoff`, that copy is old: this skill CAN send tasks, so keep looking. Look here:
 1. `$CODEX_CHATS` env var (full path to the binary).
 2. `codex-chats` on `PATH`.
 3. `~/codex-chats/bin/codex-chats[.exe]` (Windows: `$HOME\codex-chats\bin\codex-chats.exe`), or `~/Development/codex-chats-cli-reader/bin/codex-chats`.
 4. A local clone: on the user's main Windows PC it is `C:\Shared\Documents\Projects\codex-chats-cli-reader` (exe in `bin\`).
-5. Not found: do NOT try to clone it yourself. The repo is private and you usually have no credentials (plain `git clone` answers "Repository not found", and `gh` may not be installed). Stop and ask the user to either download the latest release exe from https://github.com/zORg-alex/codex-chats-cli-reader/releases into `~/codex-chats/bin/` (create that folder for them first and give its full path), or clone the repo and tell you where.
+5. Not found or all too old: ask the user before installing, then `git clone https://github.com/zORg-alex/codex-bridge.git ~/codex-bridge` (the Windows exe is committed in `bin/`).
 On Linux/macOS only the Windows exe is committed, so build it in the clone: `sh ./build.sh` (needs `cc`); also rebuild when the clone has a source update but `bin/codex-chats` is older. On Windows with MSVC: `build.cmd`.
-If the binary is old (`codex-chats --version` below 1.3.0, which added `handoff`; 1.2.0 added multiple `--home` folders), suggest a newer release or `git pull` in the clone (and rebuild on Linux/macOS).
+If the newest binary is still below 1.3.1, suggest `git pull` in the clone (and rebuild on Linux/macOS).
 
 Run `codex-chats --help` once if unsure of options. Reference:
 ```
@@ -52,13 +52,14 @@ Chats for one project may be split between Codex folders (e.g. Windows `C:\Users
 8. Offer (don't auto-do) to record durable findings in the repo docs or a claude.ai Project doc (`Projects` tool, e.g. `claude/history/<feature>.md`) — only with the user's OK.
 
 ## Handing work to a Codex chat
-Use when the user asks to send a task to Codex, or work needs the Codex chat that built a feature (its context or Codex-only tools). Needs version 1.2.0+.
+Use when the user asks to send a task to Codex, or work needs the Codex chat that built a feature (its context or Codex-only tools). Needs version 1.3.0+ (see "Get the tool" if yours has no `handoff`).
 1. Find the chat as in Steps 1–2 and confirm with the user which chat gets the task, unless they named it. Say what you will send.
 2. Write a self-contained task: goal, what is known (files, symptoms, what you already ruled out), what "done" means, and how to verify. Codex runs non-interactively and cannot ask questions.
 3. `codex-chats handoff <chatId> --dry-run "<task>"` once if unsure what will run (folder, sandbox, Codex path).
 4. Send it with the task on stdin (safe for quotes and non-ASCII text), from the Bash tool with a heredoc: `codex-chats handoff <chatId> - --from "Claude Code" <<'EOF' ... EOF`. The default `--via app` queues the message in the Codex desktop app (`codex queue` + `codex://threads/wake/<id>`): it works while the chat is open there, the user sees it live, and it runs with the chat's own settings. A message queued while a turn is running gets steered into that turn and derails it, so by default (`--if-busy wait`) the tool waits for the running turn to finish before queueing. It cannot see a message the user is still typing, so when the user is active in that chat, ask before sending. `--via exec` is the headless fallback (no app; `--read-only` / `--model` apply), but it fails while the app has the chat loaded ("already has an active writer").
 5. It waits for that turn to finish (up to `--timeout`, default 120 min), which can take many minutes: run it as a background command (`run_in_background`) so its exit notifies you; that is your callback. `--callback CMD` (report on stdin, `CODEX_HANDOFF_*` env vars) is for other consumers; `--detach` needs `--callback` and returns immediately; `--no-wait` only queues.
-6. The report is Codex's own claim: check `git log`/diff in its folder before telling the user it is done. On timeout, read the chat (`read <id> --turns N`) to see where it stands.
+6. Exit code 0 means Codex finished; 1 means it failed, was aborted or timed out, with the reason printed. "Codex could not run the task: The '...' model is not supported" means the chat is set to a model this account or Codex version cannot use: nothing was done, so do not wait or resend. Ask the user to pick another model in that chat or update the Codex app. Versions before 1.3.1 show this as "(Codex finished the turn without a final message)".
+7. The report is Codex's own claim: check `git log`/diff in its folder before telling the user it is done. On timeout, read the chat (`read <id> --turns N`) to see where it stands.
 
 ## No shell on the machine (Cowork with remote-device file tools only)
 1. `get_device_info`; if the Codex folder (e.g. `C:\Users\<user>\.codex`) or the folder holding the codex-chats repo isn't connected, `device_request_folder_access` for it.

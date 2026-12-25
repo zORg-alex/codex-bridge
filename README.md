@@ -14,12 +14,12 @@ Read your local **Codex** (ChatGPT desktop / Codex CLI) chat history from the co
 
 Windows (prebuilt exe):
 ```powershell
-gh repo clone codex-chats-cli-reader $HOME\codex-chats        # your private copy
+git clone https://github.com/zORg-alex/codex-bridge.git $HOME\codex-chats
 & $HOME\codex-chats\bin\codex-chats.exe --version
 ```
 Linux / macOS (build, needs only `cc`):
 ```sh
-gh repo clone codex-chats-cli-reader ~/codex-chats && cd ~/codex-chats && sh ./build.sh
+git clone https://github.com/zORg-alex/codex-bridge.git ~/codex-chats && cd ~/codex-chats && sh ./build.sh
 ~/codex-chats/bin/codex-chats --version
 ```
 Optionally add the `bin` folder to `PATH`, or set `CODEX_CHATS` to the full path of the binary. Tagged versions (`v*`) also publish the exe as a GitHub release asset.
@@ -97,7 +97,7 @@ Before queueing, if the chat has a turn running (a `task_started` without its `t
 
 Common options:
 - The task is wrapped in a short header naming the sender (`--from NAME`) and asking for a final report.
-- Output: the report on stdout; exit 0 on success, 1 on failure, timeout or abort. Progress stays in memory (shown with `--verbose`; on `exec` failures the last 4 KB of Codex's log are included).
+- Output: the report on stdout; exit 0 on success, 1 on failure, timeout or abort. A turn Codex ends with an error (for example, a model the account cannot use) is a failure, and the error text is the report. Progress stays in memory (shown with `--verbose`; on `exec` failures the last 4 KB of Codex's log are included).
 - `--callback CMD`: afterwards runs `CMD` through the shell (`cmd /c` / `sh -c`) with the report on stdin and `CODEX_HANDOFF_CHAT`, `CODEX_HANDOFF_TITLE`, `CODEX_HANDOFF_FOLDER`, `CODEX_HANDOFF_EXIT` set.
 - `--detach` (needs `--callback`): runs the whole handoff in a background process and returns immediately.
 - `--dry-run` prints what would run, without running it.
